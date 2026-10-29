@@ -67,6 +67,14 @@ const paymentHistorySchema = new mongoose.Schema({
     type: String,
     trim: true,
     default: ''
+  },
+  // Raised through a Stripe account that belongs to somebody else. The money
+  // never reaches us, so it is kept out of accounting runs and reports — while
+  // the row itself stays, because the person who raised it still needs to see
+  // their own invoice as paid.
+  isExternal: {
+    type: Boolean,
+    default: false
   }
 }, {
   timestamps: true
@@ -76,6 +84,7 @@ const paymentHistorySchema = new mongoose.Schema({
 paymentHistorySchema.index({ clientId: 1, paymentDate: -1 });
 paymentHistorySchema.index({ userId: 1, paymentDate: -1 });
 paymentHistorySchema.index({ status: 1 });
+paymentHistorySchema.index({ isExternal: 1, paymentDate: -1 });
 
 const PaymentHistory = mongoose.model('PaymentHistory', paymentHistorySchema);
 export default PaymentHistory;

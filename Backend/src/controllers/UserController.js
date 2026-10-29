@@ -1,6 +1,8 @@
 import User from "../model/User.js";
 import Client from "../model/Client.js";
 import bcrypt from "bcryptjs";
+import { attachStripeKey } from "../services/affiliateService.js";
+import UserPermission from "../model/UserPermission.js";
 import jwt from "jsonwebtoken";
 import { encrypt } from "../utils/encryption.js";
 import { logUserAction, logActivity } from "../services/activityLogService.js";
@@ -28,9 +30,31 @@ export async function getUser(req, res) {
   }
 }
 
+// The role an affiliated account is given. Not offered in the Role dropdown:
+// it is assigned by ticking the affiliated box, so the two can never disagree.
+export const AFFILIATE_ROLE = 'Affiliate';
+
+// The only permission an affiliated account needs. Granted on creation so an
+// administrator does not have to remember a second step in a second screen.
+const AFFILIATE_PERMISSIONS = ['create_affiliate_links'];
+
+const clampPercent = (v) => Math.min(100, Math.max(0, Number(v) || 0));
+
+async function grantAffiliatePermissions(userId) {
+  await Promise.all(AFFILIATE_PERMISSIONS.map((permissionName) => UserPermission.findOneAndUpdate(
+    { userId, permissionName },
+    { granted: true },
+    { upsert: true },
+  )));
+}
+
 export async function createUser(req, res) {
   try {
-    const { First_Name, Last_Name, Email, Password, Confirm_Password, Role, workEmail, workEmailName, workPassword } = req.body;
+    const {
+      First_Name, Last_Name, Email, Password, Confirm_Password, Role,
+      workEmail, workEmailName, workPassword, stripeAccountId,
+      isAffiliate, stripeSecretKey, commissionPercent,
+    } = req.body;
 
     // Validate required fields
     if (!First_Name || !Last_Name || !Email || !Password || !Confirm_Password) {
@@ -76,8 +100,29 @@ export async function createUser(req, res) {
       Email: Email.trim().toLowerCase(),
       Password: hashedPassword,
       Confirm_Password: hashedConfirmPassword,
-      Role: Role || 'Employee'
+      // An affiliated account's role is decided for it, not chosen: the whole
+      // point is that they get one screen and nothing else.
+      Role: isAffiliate ? AFFILIATE_ROLE : (Role || 'Employee'),
     };
+
+    if (isAffiliate) {
+      userData.isAffiliate = true;
+      userData.commissionPercent = clampPercent(commissionPercent);
+
+      // The key is pasted on this form rather than picked from a list, because
+      // an affiliate and their Stripe account arrive together. The same key
+      // pasted twice resolves to the one account.
+      try {
+        const account = await attachStripeKey({
+          secretKey: stripeSecretKey,
+          label: `${First_Name.trim()} ${Last_Name.trim()}`.trim() || 'Affiliated account',
+          userId: req.user?._id,
+        });
+        userData.stripeAccountId = account._id;
+      } catch (err) {
+        return res.status(400).json({ message: 'Validation error', error: err.message });
+      }
+    }
 
     // Add work email if provided
     if (workEmail) {
@@ -94,7 +139,14 @@ export async function createUser(req, res) {
       userData.workPassword = encrypt(workPassword);
     }
 
+    // Which Stripe account this person raises invoices through. Blank means
+    // the key in .env, which is how everyone worked before payment accounts.
+    if (stripeAccountId !== undefined) {
+      userData.stripeAccountId = stripeAccountId || null;
+    }
+
     const user = await User.create(userData);
+    if (userData.isAffiliate) await grantAffiliatePermissions(user._id);
 
     // Log activity (only for admin actions)
     if (req.user && req.user.Role === 'Admin') {
@@ -141,7 +193,11 @@ export async function createUser(req, res) {
 
 export async function updateUser(req, res) {
   try {
-    const { First_Name, Last_Name, Email, Password, Confirm_Password, Role, workEmail, workEmailName, workPassword } = req.body;
+    const {
+      First_Name, Last_Name, Email, Password, Confirm_Password, Role,
+      workEmail, workEmailName, workPassword, stripeAccountId,
+      isAffiliate, stripeSecretKey, commissionPercent,
+    } = req.body;
 
     // Prepare update fields
     let updateFields = {};
@@ -180,7 +236,39 @@ export async function updateUser(req, res) {
       updateFields.workPassword = workPassword ? encrypt(workPassword) : '';
     }
 
+    if (stripeAccountId !== undefined) {
+      updateFields.stripeAccountId = stripeAccountId || null;
+    }
+
+    if (isAffiliate !== undefined) {
+      updateFields.isAffiliate = !!isAffiliate;
+      // Turning the flag on takes the role with it; turning it off hands the
+      // role back to whatever was chosen, falling back to Employee.
+      updateFields.Role = isAffiliate
+        ? AFFILIATE_ROLE
+        : (Role && Role !== AFFILIATE_ROLE ? Role : 'Employee');
+    }
+    if (commissionPercent !== undefined) {
+      updateFields.commissionPercent = clampPercent(commissionPercent);
+    }
+
+    // A blank key means "leave it alone" — the form never has the real one to
+    // send back, so an empty field must not detach the account.
+    if (stripeSecretKey?.trim()) {
+      try {
+        const account = await attachStripeKey({
+          secretKey: stripeSecretKey,
+          label: `${First_Name || ''} ${Last_Name || ''}`.trim() || 'Affiliated account',
+          userId: req.user?._id,
+        });
+        updateFields.stripeAccountId = account._id;
+      } catch (err) {
+        return res.status(400).json({ message: 'Validation error', error: err.message });
+      }
+    }
+
     const user = await User.findByIdAndUpdate(req.params.id, updateFields, { new: true });
+    if (updateFields.isAffiliate) await grantAffiliatePermissions(req.params.id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
     // Log activity (only for admin actions)
@@ -394,6 +482,7 @@ export async function loginUser(req, res) {
         Last_Name: user.Last_Name,
         Email: user.Email,
         Role: user.Role,
+        isAffiliate: !!user.isAffiliate,
         token
       }
     });

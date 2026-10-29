@@ -37,6 +37,8 @@ import PaymentHistoryRoutes from './routes/PaymentHistoryRoutes.js';
 import AssignmentRoutes from './routes/AssignmentRoutes.js';
 import CustomPackageRoutes from './routes/CustomPackageRoutes.js';
 import PaymentLinkRoutes from './routes/PaymentLinkRoutes.js';
+import StripeAccountRoutes from './routes/StripeAccountRoutes.js';
+import AffiliateRoutes from './routes/AffiliateRoutes.js';
 import InquiryRoutes from './routes/InquiryRoutes.js';
 import CallScheduleRoutes from './routes/CallScheduleRoutes.js';
 import PermissionRoutes from './routes/PermissionRoutes.js';
@@ -190,6 +192,10 @@ app.use('/api/password-reset', authLimiter);
 // verification. Mount it BEFORE express.json() so its handler sees a Buffer,
 // not a parsed object. All other routes still get parsed JSON below.
 app.post('/api/invoices/webhook/stripe', express.raw({ type: 'application/json' }), stripeInvoiceWebhook);
+// One endpoint per payment account, because each Stripe account signs its
+// webhooks with its own secret. Point each account's Stripe dashboard at its
+// own URL; the bare path above stays for the key in .env.
+app.post('/api/invoices/webhook/stripe/:accountId', express.raw({ type: 'application/json' }), stripeInvoiceWebhook);
 
 // Public invoice viewer — GET-only, no auth. Mounted directly so it isn't
 // caught by the authenticated /api/invoices/* router below.
@@ -314,6 +320,8 @@ app.use("/api/payment-history", PaymentHistoryRoutes);
 app.use("/api/assignments", auditLog({ module: 'Assignments', entityType: 'Assignment' }), AssignmentRoutes);
 app.use("/api/custom-packages", auditLog({ module: 'Packages', entityType: 'CustomPackage' }), CustomPackageRoutes);
 app.use("/api/payment-links", PaymentLinkRoutes);
+app.use("/api/stripe-accounts", StripeAccountRoutes);
+app.use("/api/affiliate", AffiliateRoutes);
 app.use("/api/inquiries", auditLog({ module: 'Inquiries', entityType: 'Inquiry' }), InquiryRoutes);
 app.use("/api/call-schedules", auditLog({ module: 'CallSchedules', entityType: 'CallSchedule' }), CallScheduleRoutes);
 app.use("/api/permissions", auditLog({ module: 'Permissions', entityType: 'Permission' }), PermissionRoutes);

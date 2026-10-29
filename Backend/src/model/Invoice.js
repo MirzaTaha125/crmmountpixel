@@ -49,6 +49,10 @@ const invoiceSchema = new mongoose.Schema({
   paypalFee:           { type: Number },
 
   // Stripe fields
+  // Stamped at creation. Without it, a later status sync or cancellation would
+  // reach for whichever key happens to be current — and silently talk to the
+  // wrong Stripe account once more than one is in play.
+  stripeAccountId:     { type: mongoose.Schema.Types.ObjectId, ref: 'StripeAccount', default: null },
   stripeInvoiceId:     { type: String },
   stripeInvoiceUrl:    { type: String },
   stripeInvoiceStatus: { type: String },

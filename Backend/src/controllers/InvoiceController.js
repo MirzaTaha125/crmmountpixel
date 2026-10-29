@@ -11,6 +11,9 @@ import { sendEmail } from '../services/emailService.js';
 import { logActivity } from '../services/activityLogService.js';
 import { createAndSendInvoice, getPaypalInvoiceStatus, cancelPaypalInvoice, getPaypalInvoiceFee } from '../services/paypalService.js';
 import { createAndSendStripeInvoice, getStripeInvoiceStatus, cancelStripeInvoice, getStripeInvoiceFee, constructStripeEvent } from '../services/stripeService.js';
+import StripeAccount from '../model/StripeAccount.js';
+import { decryptSecret } from '../utils/secretBox.js';
+import { resolveStripeForUser, resolveStripeForInvoice } from './StripeAccountController.js';
 import { getIO } from '../socket.js';
 
 // ─── helpers ────────────────────────────────────────────────────────────────
@@ -384,6 +387,14 @@ export const createInvoice = async (req, res) => {
             ? `Manual invoice — marked Paid via ${manualPaymentMethod || 'unspecified method'}`
             : `Manual invoice created via ${manualPaymentMethod || 'unspecified method'}`;
         }
+        // Money raised on somebody else's Stripe account is theirs, not ours,
+        // so the row is marked and left out of our books.
+        let isExternal = false;
+        if (selectedProvider === 'stripe' && req.user?.stripeAccountId) {
+          const acct = await StripeAccount.findById(req.user.stripeAccountId).catch(() => null);
+          isExternal = !!acct?.isExternal;
+        }
+
         await PaymentHistory.create({
           clientId: resolvedClientId,
           userId: req.user._id,
@@ -396,6 +407,7 @@ export const createInvoice = async (req, res) => {
           paymentDate: new Date(),
           notes: phNotes,
           brand,
+          isExternal,
         });
       } catch (e) { console.error('PaymentHistory create error:', e.message); }
     }
@@ -410,9 +422,16 @@ export const createInvoice = async (req, res) => {
       // publicSlug. Public link is /invoice/<publicSlug> on the frontend.
     } else if (selectedProvider === 'stripe') {
       try {
+        // Whichever account this person has been assigned, falling back to the
+        // key in .env. Stamped on the invoice so a sync months from now still
+        // asks the right Stripe account about it.
+        const { account, secretKey } = await resolveStripeForUser(req.user);
+        if (account) invoice.stripeAccountId = account._id;
+
         const s = await createAndSendStripeInvoice({
           clientName, clientEmail, title, amount: numAmount, description,
           invoiceNumber,   // pass CRM invoice number so both dashboards match
+          secretKey,
         });
         invoice.stripeInvoiceId     = s.invoiceId;
         invoice.stripeInvoiceUrl    = s.invoiceUrl;
@@ -513,7 +532,7 @@ export const deleteInvoice = async (req, res) => {
       await cancelPaypalInvoice(invoice.paypalInvoiceId, 'Invoice deleted from CRM');
     }
     if (invoice.stripeInvoiceId && invoice.stripeInvoiceStatus !== 'paid') {
-      await cancelStripeInvoice(invoice.stripeInvoiceId);
+      await cancelStripeInvoice(invoice.stripeInvoiceId, await resolveStripeForInvoice(invoice));
     }
     // Remove PaymentHistory record
     if (invoice.invoiceNumber) {
@@ -584,7 +603,8 @@ async function syncInvoiceFromPaypal(invoice) {
 // Core Stripe status sync for ONE invoice. Mirrors syncInvoiceFromPaypal
 // so both providers behave identically from the caller's perspective.
 async function syncInvoiceFromStripe(invoice) {
-  const { status, invoiceUrl, paidAt } = await getStripeInvoiceStatus(invoice.stripeInvoiceId);
+  const secretKey = await resolveStripeForInvoice(invoice);
+  const { status, invoiceUrl, paidAt } = await getStripeInvoiceStatus(invoice.stripeInvoiceId, secretKey);
   invoice.stripeInvoiceStatus = status;
   if (invoiceUrl) invoice.stripeInvoiceUrl = invoiceUrl;
 
@@ -601,7 +621,7 @@ async function syncInvoiceFromStripe(invoice) {
     };
 
     if (!invoice.stripeFee) {
-      const feeData = await getStripeInvoiceFee(invoice.stripeInvoiceId);
+      const feeData = await getStripeInvoiceFee(invoice.stripeInvoiceId, secretKey);
       if (feeData) {
         invoice.stripeFee = feeData.fee;
         invoice.netAmount = feeData.netAmount;
@@ -930,10 +950,31 @@ export const stripeInvoiceWebhook = async (req, res) => {
   const signature = req.headers['stripe-signature'];
   if (!signature) return res.status(400).send('Missing stripe-signature header');
 
+  // Every Stripe account signs with its own secret, so each one gets its own
+  // endpoint: /api/invoices/webhook/stripe/<accountId>. Without the id we fall
+  // back to the key in .env, which is the original single-account behaviour and
+  // keeps any webhook already configured in Stripe working untouched.
+  let secretKey;
+  let webhookSecret;
+  const { accountId } = req.params;
+  if (accountId) {
+    const account = await StripeAccount.findById(accountId).select('+secretKey +webhookSecret').catch(() => null);
+    if (!account) {
+      console.error(`[Stripe webhook] unknown payment account ${accountId}`);
+      return res.status(404).send('Unknown payment account');
+    }
+    secretKey = decryptSecret(account.secretKey);
+    webhookSecret = decryptSecret(account.webhookSecret);
+    if (!webhookSecret) {
+      console.error(`[Stripe webhook] no signing secret stored for "${account.label}"`);
+      return res.status(400).send('No signing secret configured for this payment account');
+    }
+  }
+
   let event;
   try {
     // req.body here is a Buffer because we mount express.raw() before this route.
-    event = constructStripeEvent(req.body, signature);
+    event = constructStripeEvent(req.body, signature, { secretKey, webhookSecret });
   } catch (err) {
     console.error('[Stripe webhook] signature verification failed:', err.message);
     return res.status(400).send(`Webhook Error: ${err.message}`);

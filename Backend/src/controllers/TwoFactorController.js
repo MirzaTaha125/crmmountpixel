@@ -555,6 +555,7 @@ export async function verify2FALogin(req, res) {
         Last_Name: user.Last_Name,
         Email: user.Email,
         Role: user.Role,
+        isAffiliate: !!user.isAffiliate,
         token
       }
     });

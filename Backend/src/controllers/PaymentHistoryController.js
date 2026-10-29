@@ -36,8 +36,15 @@ export async function getClientPaymentHistory(req, res) {
 export async function getUserPaymentHistory(req, res) {
   try {
     const userId = req.user._id;
-    const { status, month, year, startDate, endDate } = req.query;
+    const { status, month, year, startDate, endDate, includeExternal } = req.query;
     let filter = {};
+
+    // Money raised on a partner's own Stripe account is not ours, so it stays
+    // out of reports by default. `includeExternal=1` brings it back for anyone
+    // who genuinely wants the combined picture.
+    if (includeExternal !== '1' && includeExternal !== 'true') {
+      filter.isExternal = { $ne: true };
+    }
 
     // Status filter
     if (status) {

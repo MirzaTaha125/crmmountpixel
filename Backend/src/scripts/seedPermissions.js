@@ -431,6 +431,25 @@ const permissions = [
     category: 'permissions'
   },
   
+  // Affiliated accounts
+  {
+    name: 'create_affiliate_links',
+    description: 'Raise Stripe payment links on an affiliated account',
+    category: 'payments'
+  },
+  {
+    name: 'view_affiliate_accounts',
+    description: 'See affiliated accounts and what they have collected',
+    category: 'payments'
+  },
+
+  // Payment accounts (the Stripe keys invoices are raised through)
+  {
+    name: 'manage_payment_accounts',
+    description: 'Add and assign the Stripe accounts invoices are raised through',
+    category: 'payments'
+  },
+
   // Shared credentials
   {
     name: 'view_admin_assets',

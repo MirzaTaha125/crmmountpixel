@@ -1,23 +1,43 @@
 import Stripe from 'stripe';
 
-// Lazy singleton so a missing STRIPE_SECRET_KEY doesn't crash startup —
-// we only fail when someone actually tries to charge.
-let _stripe = null;
-function getStripe() {
-  if (_stripe) return _stripe;
-  const key = process.env.STRIPE_SECRET_KEY;
+// One Stripe client per key, built on first use.
+//
+// This used to be a single global client reading STRIPE_SECRET_KEY. It is now
+// keyed by the secret, because invoices can be raised through several accounts:
+// the one in .env, and any account an administrator has added and assigned to a
+// user. Callers pass the key; leaving it out still falls back to .env, so every
+// existing call site keeps working.
+const clients = new Map();
+
+function getStripe(secretKey) {
+  const key = secretKey || process.env.STRIPE_SECRET_KEY;
   if (!key) {
-    throw new Error('STRIPE_SECRET_KEY is not set. Add it to your .env to enable Stripe invoices.');
+    throw new Error('No Stripe key available. Set STRIPE_SECRET_KEY in .env, or assign a payment account to this user.');
   }
-  _stripe = new Stripe(key);
-  return _stripe;
+  if (!clients.has(key)) clients.set(key, new Stripe(key));
+  return clients.get(key);
 }
 
-// True if we're using a Stripe test/sandbox key (starts with sk_test_).
-// Helpful for showing "test mode" hints in the CRM but never blocks anything.
-export function isStripeTestMode() {
-  const key = process.env.STRIPE_SECRET_KEY || '';
-  return key.startsWith('sk_test_');
+// True if this is a Stripe test/sandbox key. Helpful for showing "test mode"
+// hints in the CRM but never blocks anything.
+export function isStripeTestMode(secretKey) {
+  const key = secretKey || process.env.STRIPE_SECRET_KEY || '';
+  return key.startsWith('sk_test_') || key.startsWith('rk_test_');
+}
+
+// Checks a key is usable before it is saved against an account, so a typo is
+// caught at the point it is pasted rather than on the first real invoice.
+// Returns what the key can tell us about itself without charging anything.
+export async function verifyStripeKey(secretKey) {
+  const stripe = new Stripe(secretKey);
+  // The cheapest call that proves the key is live and has invoice access.
+  const list = await stripe.invoices.list({ limit: 1 });
+  return {
+    ok: true,
+    testMode: isStripeTestMode(secretKey),
+    restricted: secretKey.startsWith('rk_'),
+    invoiceCount: list.data.length,
+  };
 }
 
 /**
@@ -25,11 +45,11 @@ export function isStripeTestMode() {
  * Requires STRIPE_WEBHOOK_SECRET in .env (from the Stripe dashboard).
  * Throws on invalid signature.
  */
-export function constructStripeEvent(rawBody, signature) {
-  const stripe = getStripe();
-  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+export function constructStripeEvent(rawBody, signature, { secretKey, webhookSecret } = {}) {
+  const stripe = getStripe(secretKey);
+  const secret = webhookSecret || process.env.STRIPE_WEBHOOK_SECRET;
   if (!secret) {
-    throw new Error('STRIPE_WEBHOOK_SECRET is not set. Add it to your .env to accept Stripe webhooks.');
+    throw new Error('No webhook signing secret. Add one to this payment account, or set STRIPE_WEBHOOK_SECRET in .env.');
   }
   return stripe.webhooks.constructEvent(rawBody, signature, secret);
 }
@@ -43,8 +63,8 @@ export function constructStripeEvent(rawBody, signature) {
  * Stripe status values are lowercase:
  *   draft | open | paid | uncollectible | void
  */
-export async function createAndSendStripeInvoice({ clientName, clientEmail, title, amount, description, invoiceNumber }) {
-  const stripe = getStripe();
+export async function createAndSendStripeInvoice({ clientName, clientEmail, title, amount, description, invoiceNumber, secretKey }) {
+  const stripe = getStripe(secretKey);
 
   if (!clientEmail) {
     throw new Error('clientEmail is required to send a Stripe invoice');
@@ -121,8 +141,8 @@ export async function createAndSendStripeInvoice({ clientName, clientEmail, titl
  * Fetch the current status + hosted URL for a Stripe invoice.
  * Returns { status, invoiceUrl, paidAt } to match getPaypalInvoiceStatus.
  */
-export async function getStripeInvoiceStatus(invoiceId) {
-  const stripe = getStripe();
+export async function getStripeInvoiceStatus(invoiceId, secretKey) {
+  const stripe = getStripe(secretKey);
   const inv = await stripe.invoices.retrieve(invoiceId);
   return {
     status: inv.status || 'draft',
@@ -138,8 +158,8 @@ export async function getStripeInvoiceStatus(invoiceId) {
  * Only OPEN invoices can be voided; DRAFT invoices are deleted; PAID
  * ones must be refunded separately. This helper handles the first two.
  */
-export async function cancelStripeInvoice(invoiceId) {
-  const stripe = getStripe();
+export async function cancelStripeInvoice(invoiceId, secretKey) {
+  const stripe = getStripe(secretKey);
   try {
     const inv = await stripe.invoices.retrieve(invoiceId);
     if (inv.status === 'draft') {
@@ -158,8 +178,8 @@ export async function cancelStripeInvoice(invoiceId) {
  * Returns { fee, netAmount } — both as numbers. Returns null if unavailable
  * (e.g. invoice not yet paid, or no charge attached).
  */
-export async function getStripeInvoiceFee(invoiceId) {
-  const stripe = getStripe();
+export async function getStripeInvoiceFee(invoiceId, secretKey) {
+  const stripe = getStripe(secretKey);
   try {
     const inv = await stripe.invoices.retrieve(invoiceId, {
       expand: ['charge.balance_transaction'],
@@ -176,5 +196,105 @@ export async function getStripeInvoiceFee(invoiceId) {
   } catch (e) {
     console.error('getStripeInvoiceFee failed:', e?.message);
     return null;
+  }
+}
+
+// ─── Payment links ──────────────────────────────────────────────────────────
+//
+// Used by affiliated accounts. A payment link is not an invoice: there is no
+// customer record and nothing is emailed — it is a URL that can be sent
+// anywhere and paid by whoever opens it.
+
+/**
+ * Creates a Stripe payment link for a single item.
+ *
+ * Stripe needs a Product and a Price before it will make a link, so all three
+ * are created here and their ids returned together.
+ *
+ * `oneTime` closes the link after the first completed payment. There is no
+ * expiry option in Stripe's API, so a closing date is kept on our side and
+ * enforced by deactivating the link — see expireAffiliateLinks().
+ */
+export async function createStripePaymentLink({
+  service, description, amount, currency = 'usd', oneTime = true,
+  clientName, clientEmail, metadata = {}, secretKey,
+}) {
+  const stripe = getStripe(secretKey);
+
+  const product = await stripe.products.create({
+    name: service,
+    description: description || undefined,
+  });
+
+  const price = await stripe.prices.create({
+    product: product.id,
+    unit_amount: Math.round(parseFloat(amount) * 100),
+    currency: String(currency).toLowerCase(),
+  });
+
+  const payload = {
+    line_items: [{ price: price.id, quantity: 1 }],
+    // Carried into every checkout session, so a payment can be traced back to
+    // the CRM record and the person who raised it.
+    metadata: {
+      ...metadata,
+      clientName: clientName || '',
+      clientEmail: clientEmail || '',
+    },
+  };
+  if (oneTime) {
+    payload.restrictions = { completed_sessions: { limit: 1 } };
+  }
+
+  const link = await stripe.paymentLinks.create(payload);
+
+  // Stripe has no field for the customer's email on a link, but it honours
+  // prefilled_email in the query string — one less thing for them to type.
+  const url = clientEmail
+    ? `${link.url}?prefilled_email=${encodeURIComponent(clientEmail)}`
+    : link.url;
+
+  return {
+    paymentLinkId: link.id,
+    url,
+    priceId: price.id,
+    productId: product.id,
+  };
+}
+
+/**
+ * What a payment link has actually collected.
+ *
+ * Checkout sessions are the only record of a payment against a link, so they
+ * are listed and the completed ones added up. Returns amounts in major units
+ * (dollars, not cents) to match everything else in the CRM.
+ */
+export async function getPaymentLinkTotals(paymentLinkId, secretKey) {
+  const stripe = getStripe(secretKey);
+  let paidCount = 0;
+  let paidAmount = 0;
+
+  // Auto-pagination: a reusable link can have more sessions than one page.
+  for await (const session of stripe.checkout.sessions.list({
+    payment_link: paymentLinkId,
+    limit: 100,
+  })) {
+    if (session.payment_status === 'paid' || session.payment_status === 'no_payment_required') {
+      paidCount += 1;
+      paidAmount += (session.amount_total || 0) / 100;
+    }
+  }
+
+  return { paidCount, paidAmount };
+}
+
+/** Stops a payment link accepting further payments. Existing ones are kept. */
+export async function deactivateStripePaymentLink(paymentLinkId, secretKey) {
+  const stripe = getStripe(secretKey);
+  try {
+    await stripe.paymentLinks.update(paymentLinkId, { active: false });
+  } catch (e) {
+    // A link that is already gone or already inactive is not a failure.
+    console.error('deactivateStripePaymentLink failed:', e?.message);
   }
 }

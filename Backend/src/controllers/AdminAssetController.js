@@ -1,37 +1,5 @@
-import crypto from 'crypto';
 import AdminAsset from '../model/AdminAsset.js';
-
-const ALGORITHM = 'aes-256-cbc';
-
-function getKey() {
-  const hex = process.env.ASSET_ENCRYPTION_KEY;
-  if (!hex || hex.length !== 64) {
-    throw new Error('ASSET_ENCRYPTION_KEY must be a 64-character hex string in .env');
-  }
-  return Buffer.from(hex, 'hex');
-}
-
-function encrypt(plainText) {
-  const key = getKey();
-  const iv = crypto.randomBytes(16);
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
-  const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
-  return iv.toString('hex') + ':' + encrypted.toString('hex');
-}
-
-function decrypt(stored) {
-  try {
-    const [ivHex, encHex] = stored.split(':');
-    if (!ivHex || !encHex) return stored; // not encrypted (legacy)
-    const key = getKey();
-    const iv = Buffer.from(ivHex, 'hex');
-    const encBuf = Buffer.from(encHex, 'hex');
-    const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
-    return Buffer.concat([decipher.update(encBuf), decipher.final()]).toString('utf8');
-  } catch {
-    return stored; // fallback: return as-is if decryption fails
-  }
-}
+import { encryptSecret as encrypt, decryptSecret as decrypt } from '../utils/secretBox.js';
 
 function decryptAsset(asset) {
   const obj = asset.toObject();

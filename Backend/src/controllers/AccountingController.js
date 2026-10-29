@@ -61,6 +61,9 @@ async function computeLedger({ month, year, startDate, endDate, brandsQuery, inc
   const payments = await PaymentHistory.find({
     status: 'Completed',
     paymentDate: dateFilter,
+    // Invoices raised on a partner's own Stripe account never paid us, so they
+    // are not revenue here. Without this the books quietly inflate.
+    isExternal: { $ne: true },
   })
     .populate('clientId', 'name email brand')
     .sort({ paymentDate: -1 })

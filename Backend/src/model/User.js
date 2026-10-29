@@ -30,6 +30,30 @@ const userSchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: 'Role'
     },
+    // Which Stripe account this person's invoices and payment links are raised
+    // through. Several people can share one account; each still only sees what
+    // they raised. Unset means the key in .env, which is how everyone worked
+    // before payment accounts existed.
+    stripeAccountId:{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'StripeAccount',
+        default: null
+    },
+    // An affiliated account: somebody outside the team who raises payment links
+    // on a Stripe account we hold the key for. They get one screen and nothing
+    // else, and their Role is set for them rather than chosen.
+    isAffiliate:{
+        type: Boolean,
+        default: false
+    },
+    // The percentage of what they collect that is ours. Snapshotted onto each
+    // link at creation, so changing it later never rewrites past earnings.
+    commissionPercent:{
+        type: Number,
+        default: 0,
+        min: 0,
+        max: 100
+    },
     workEmail: {
         type: String,
         trim: true,
