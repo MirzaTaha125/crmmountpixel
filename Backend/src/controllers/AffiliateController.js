@@ -24,7 +24,7 @@ function resolveExpiry({ expiresAt, expiresInDays }) {
 export async function createAffiliateLink(req, res) {
   try {
     const {
-      service, description, amount, linkType, clientName, clientEmail,
+      service, description, amount, clientName, clientEmail,
       expiresAt, expiresInDays,
     } = req.body;
 
@@ -39,14 +39,18 @@ export async function createAffiliateLink(req, res) {
       });
     }
 
-    const oneTime = linkType !== 'reusable';
+    // Always one-time. Every link here is raised for a particular client and a
+    // particular package, so a URL that keeps taking payments after the first
+    // is a way to be paid twice by accident. Not a choice on the form, and not
+    // a choice here either — `linkType` in the body is ignored.
+    const oneTime = true;
     const link = new AffiliateLink({
       user: req.user._id,
       stripeAccountId: req.user.stripeAccountId,
       service: service.trim(),
       description: description?.trim() || '',
       amount: numAmount,
-      linkType: oneTime ? 'one_time' : 'reusable',
+      linkType: 'one_time',
       clientName: clientName?.trim() || '',
       clientEmail: clientEmail?.trim() || '',
       // The form asks "expires in how many days", which is how people think
