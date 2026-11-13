@@ -215,8 +215,15 @@ export const getUserPermissions = async (req, res) => {
     // Since this route requires authentication, req.user should always be available
     // Users can only request their own permissions, so we'll use req.user directly
     const user = req.user;
-    
+
     if (!user) {
+      // A client token is authenticated — it is just not a staff one, and
+      // permissions are a staff idea. Saying 401 here told the frontend the
+      // session had expired, which signed the client out of their own portal
+      // the moment it loaded. 403 is the honest answer: known, not allowed.
+      if (req.client) {
+        return res.status(403).json({ message: 'Permissions are for staff accounts' });
+      }
       return res.status(401).json({ message: 'User not authenticated' });
     }
     

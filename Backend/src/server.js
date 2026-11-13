@@ -39,6 +39,7 @@ import CustomPackageRoutes from './routes/CustomPackageRoutes.js';
 import PaymentLinkRoutes from './routes/PaymentLinkRoutes.js';
 import StripeAccountRoutes from './routes/StripeAccountRoutes.js';
 import AffiliateRoutes from './routes/AffiliateRoutes.js';
+import AdSpendRoutes from './routes/AdSpendRoutes.js';
 import InquiryRoutes from './routes/InquiryRoutes.js';
 import CallScheduleRoutes from './routes/CallScheduleRoutes.js';
 import PermissionRoutes from './routes/PermissionRoutes.js';
@@ -61,7 +62,9 @@ import ShareholderRoutes from './routes/ShareholderRoutes.js';
 import WithdrawalRoutes from './routes/WithdrawalRoutes.js';
 import HoldInUSRoutes from './routes/HoldInUSRoutes.js';
 import MarketingRoutes from './routes/MarketingRoutes.js';
-import { autoSyncPendingInvoices, stripeInvoiceWebhook, publicInvoiceView } from './controllers/InvoiceController.js';
+import {
+  autoSyncPendingInvoices, stripeInvoiceWebhook, publicInvoiceView, getPublicInvoicePdf,
+} from './controllers/InvoiceController.js';
 import AdminAssetRoutes from './routes/AdminAssetRoutes.js';
 import PublicInquiryRoutes from './routes/PublicInquiryRoutes.js';
 import BrandRoutes from './routes/BrandRoutes.js';
@@ -200,6 +203,7 @@ app.post('/api/invoices/webhook/stripe/:accountId', express.raw({ type: 'applica
 // Public invoice viewer — GET-only, no auth. Mounted directly so it isn't
 // caught by the authenticated /api/invoices/* router below.
 app.get('/api/invoice-view/:slug', publicInvoiceView);
+app.get('/api/invoice-view/:slug/pdf', getPublicInvoicePdf);
 
 app.use(express.json());
 
@@ -322,6 +326,7 @@ app.use("/api/custom-packages", auditLog({ module: 'Packages', entityType: 'Cust
 app.use("/api/payment-links", PaymentLinkRoutes);
 app.use("/api/stripe-accounts", StripeAccountRoutes);
 app.use("/api/affiliate", AffiliateRoutes);
+app.use("/api/ad-spend", AdSpendRoutes);
 app.use("/api/inquiries", auditLog({ module: 'Inquiries', entityType: 'Inquiry' }), InquiryRoutes);
 app.use("/api/call-schedules", auditLog({ module: 'CallSchedules', entityType: 'CallSchedule' }), CallScheduleRoutes);
 app.use("/api/permissions", auditLog({ module: 'Permissions', entityType: 'Permission' }), PermissionRoutes);

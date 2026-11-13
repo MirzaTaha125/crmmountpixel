@@ -245,6 +245,10 @@ export async function deleteSalary(req, res) {
   }
 }
 
+// A payslip's letterhead is not a choice. Everybody on the payroll is employed
+// by Mount Pixels whichever brand their work is sold under, so the identity is
+// fixed in services/pdf/house.js rather than picked per download.
+
 // GET /api/salaries/:id/payslip — one slip.
 export async function getPayslip(req, res) {
   try {

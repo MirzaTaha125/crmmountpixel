@@ -7,6 +7,9 @@ import PaymentLink from "../model/PaymentLink.js";
 import { logClientAction, logActivity } from "../services/activityLogService.js";
 import Brand from "../model/Brand.js";
 
+// Anything the user typed that reaches a $regex goes through this first.
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 // Helper function to generate brand-specific client ID
 export async function generateClientId(brand) {
   // Prefix comes from the Brand record's code (managed in the Brands tab) instead of
@@ -22,24 +25,28 @@ export async function generateClientId(brand) {
   // the numbering continuous even if a brand's name differs slightly from older records
   // (e.g. "Webdeveloper Inc" vs "Webdevelopers Inc"), which would otherwise restart at
   // 001 and collide with an existing ID like WDI001.
-  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const clients = await Client.find({
-    clientId: { $regex: `^${escapedPrefix}[0-9]` }
-  }).sort({ clientId: -1 }).limit(1);
+  const escapedPrefix = escapeRegex(prefix);
+  // The highest is found by comparing NUMBERS here rather than asking Mongo to
+  // sort, because Mongo sorts these as text: "MP999" sorts above "MP1000", and a
+  // hand-typed "MP7" sorts above "MP012". Either would hand back an ID already in
+  // use. Only the id field is fetched, so this stays cheap.
+  const existing = await Client.find(
+    { clientId: { $regex: `^${escapedPrefix}[0-9]` } },
+    { clientId: 1 },
+  ).lean();
 
-  let nextNumber = 1;
-
-  if (clients.length > 0 && clients[0].clientId) {
-    // Extract the trailing number from the existing client ID (e.g. "WDI014" -> 14)
-    const match = clients[0].clientId.match(/\d+$/);
+  let highest = 0;
+  for (const c of existing) {
+    const match = String(c.clientId || '').match(/\d+$/);
     if (match) {
-      nextNumber = parseInt(match[0], 10) + 1;
+      const n = parseInt(match[0], 10);
+      if (n > highest) highest = n;
     }
   }
 
-  // Format with leading zeros (3 digits)
-  const formattedNumber = nextNumber.toString().padStart(3, '0');
-  return `${prefix}${formattedNumber}`;
+  // Three digits while that is enough; past 999 it grows a digit rather than
+  // wrapping back onto numbers already taken.
+  return `${prefix}${String(highest + 1).padStart(3, '0')}`;
 }
 
 // GET clients (filter by name/status + employee assigned filter)
@@ -48,12 +55,14 @@ export async function getClients(req, res) {
     const { name, status, assignedEmployee, brand } = req.query;
     const filter = {};
     
-    // Search by name or clientId
+    // Search by name or clientId. What was typed is escaped first: a stray
+    // "(" or "*" in the search box is a character to look for, not a pattern,
+    // and unescaped it throws the whole query.
     if (name) {
-      // Search both name and clientId using $or
+      const safe = escapeRegex(String(name));
       filter.$or = [
-        { name: { $regex: name, $options: 'i' } },
-        { clientId: { $regex: name, $options: 'i' } }
+        { name: { $regex: safe, $options: 'i' } },
+        { clientId: { $regex: safe, $options: 'i' } }
       ];
     }
     if (status) filter.status = status;
@@ -199,15 +208,36 @@ export async function createClient(req, res) {
       clientData.password = await bcrypt.hash(req.body.password.trim(), 10);
     }
     
-    // Generate brand-specific client ID
-    if (clientData.brand && clientData.brand.trim() !== '') {
+    // A client ID typed in by hand wins; otherwise one is generated from the
+    // brand. The explicit case matters when a client is being carried over
+    // from somewhere else and has to keep the number it already had.
+    if (req.body.clientId && String(req.body.clientId).trim()) {
+      clientData.clientId = String(req.body.clientId).trim();
+    } else if (clientData.brand && clientData.brand.trim() !== '') {
       const clientId = await generateClientId(clientData.brand);
       if (clientId) {
         clientData.clientId = clientId;
       }
     }
     
-    const client = await Client.create(clientData);
+    // Two clients created in the same moment can both be handed the same next
+    // number — reading the highest and writing the new one are not one operation.
+    // The unique index catches it; this asks for the next number again rather
+    // than failing in front of whoever happened to be second.
+    const autoNumbered = !(req.body.clientId && String(req.body.clientId).trim());
+    let client;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        client = await Client.create(clientData);
+        break;
+      } catch (createError) {
+        const clashedOnId = createError?.code === 11000
+          && Object.keys(createError.keyPattern || createError.keyValue || {})[0] === 'clientId';
+        if (!clashedOnId || !autoNumbered || attempt >= 3) throw createError;
+        clientData.clientId = await generateClientId(clientData.brand);
+        if (!clientData.clientId) throw createError;
+      }
+    }
     
     // Log activity (only for admin actions)
     if (req.user && req.user.Role === 'Admin') {
@@ -319,7 +349,14 @@ export async function updateClient(req, res) {
     if (req.body.address !== undefined) updateData.address = req.body.address?.trim() || null;
     if (req.body.brand !== undefined) updateData.brand = req.body.brand?.trim() || '';
     if (req.body.status !== undefined) updateData.status = req.body.status;
-    if (req.body.clientId !== undefined) updateData.clientId = req.body.clientId?.trim() || null;
+    const unsetData = {};
+    if (req.body.clientId !== undefined) {
+      const wanted = req.body.clientId?.trim();
+      if (wanted) updateData.clientId = wanted;
+      // Cleared, so the field goes away entirely. Storing null instead would
+      // occupy the unique index and block the next client from being cleared.
+      else unsetData.clientId = '';
+    }
 
     // Hash password if provided (only update if password is not empty)
     if (req.body.password !== undefined && req.body.password.trim()) {
@@ -333,7 +370,8 @@ export async function updateClient(req, res) {
       req.body.totalAmount !== undefined ||
       req.body.paidAmount !== undefined ||
       req.body.dueAmount !== undefined ||
-      (updateData.brand && !updateData.clientId)
+      (updateData.brand && !updateData.clientId) ||
+      updateData.clientId
     ) {
       existingClient = await Client.findById(id);
     }
@@ -363,7 +401,48 @@ export async function updateClient(req, res) {
       updateData.dueAmount = req.body.dueAmount !== undefined ? parseFloat(req.body.dueAmount) : (total - paid >= 0 ? total - paid : 0);
     }
     
-    const client = await Client.findByIdAndUpdate(id, updateData, { new: true, runValidators: true });
+    // Two clients cannot hold one ID, so moving an ID that is in use means
+    // trading: the other client takes the one this client is giving up. Asked
+    // for explicitly with `swapClientId`, because silently renumbering somebody
+    // else's record would be worse than refusing.
+    let swapped = null;
+    if (updateData.clientId && (req.body.swapClientId === true || req.body.swapClientId === 'true')) {
+      const holder = await Client.findOne({ clientId: updateData.clientId, _id: { $ne: id } });
+      if (holder) {
+        const me = existingClient || await Client.findById(id);
+        if (!me) return res.status(404).json({ message: "Client not found" });
+        const myOldId = me.clientId || null;
+
+        // The other client lets go of the ID first — the index is unique, so
+        // the two cannot both hold it even for an instant. Unset rather than
+        // null, for the same reason as above.
+        await Client.updateOne({ _id: holder._id }, { $unset: { clientId: '' } });
+        try {
+          await Client.updateOne({ _id: id }, { $set: { clientId: updateData.clientId } });
+          if (myOldId) {
+            await Client.updateOne({ _id: holder._id }, { $set: { clientId: myOldId } });
+          }
+        } catch (swapError) {
+          // Put the other client's ID back rather than leaving them without one.
+          await Client.updateOne(
+            { _id: holder._id },
+            { $set: { clientId: updateData.clientId } },
+          ).catch(() => { /* reported below either way */ });
+          throw swapError;
+        }
+
+        swapped = {
+          withClient: holder.name,
+          withClientId: holder._id,
+          gave: myOldId,
+          took: updateData.clientId,
+        };
+      }
+    }
+
+    const writes = { $set: updateData };
+    if (Object.keys(unsetData).length) writes.$unset = unsetData;
+    const client = await Client.findByIdAndUpdate(id, writes, { new: true, runValidators: true });
     if (!client) {
       return res.status(404).json({ message: "Client not found" });
     }
@@ -382,7 +461,17 @@ export async function updateClient(req, res) {
     
     const populatedClient = await Client.findById(client._id).populate('createdBy', 'First_Name Last_Name Role');
     
-    res.status(200).json({ message: "Client updated successfully", client: populatedClient });
+    res.status(200).json({
+      message: swapped
+        ? (swapped.gave
+          // Say what happened to the other client either way: a trade is one
+          // thing, leaving somebody without an ID is another.
+          ? `Client ID ${swapped.took} swapped with ${swapped.withClient}, who now has ${swapped.gave}`
+          : `Client ID ${swapped.took} taken from ${swapped.withClient}, who now has no client ID`)
+        : "Client updated successfully",
+      client: populatedClient,
+      swapped,
+    });
   } catch (error) {
     console.error('Error updating client:', error);
     
@@ -394,6 +483,20 @@ export async function updateClient(req, res) {
       });
     }
     
+    // A client ID can now be typed in by hand, so a clash with another
+    // client's is an ordinary mistake — say which value collided rather than
+    // returning a 500 with a raw index error in it.
+    if (error.code === 11000) {
+      const field = Object.keys(error.keyPattern || error.keyValue || {})[0] || 'field';
+      const value = error.keyValue ? error.keyValue[field] : undefined;
+      const friendly = field === 'email'
+        ? 'Another client already uses this email'
+        : field === 'clientId'
+          ? `Client ID ${value !== undefined ? `"${value}" ` : ''}belongs to another client. Tick "Swap" to trade IDs with them.`
+          : `Duplicate ${field}${value !== undefined ? ` "${value}"` : ''} — this value already exists`;
+      return res.status(400).json({ message: 'Duplicate entry', error: friendly, field });
+    }
+
     res.status(500).json({ 
       message: "Error updating client", 
       error: error.message || "An unexpected error occurred" 

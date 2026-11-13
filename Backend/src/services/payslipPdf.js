@@ -1,15 +1,17 @@
 import PDFDocument from 'pdfkit';
+import {
+  M, CONTENT, RIGHT, FOOTER_TOP,
+  INK, INK_2, MUTED, RULE, RULE_SOFT, WASH, BAD, OK, FONT, BOLD,
+  topBand, chip, panel, rule, label, stampFooters, money, longDate, shortDate,
+} from './pdf/theme.js';
+import { HOUSE, houseLogo, houseContact } from './pdf/house.js';
 
-const MONTHS = [
+export const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
-const INK = '#0d1117';
-const MUTED = '#6b7482';
-const LINE = '#e4e7ec';
-
-const money = (n) => `PKR ${Math.round(Number(n) || 0).toLocaleString('en-US')}`;
+const pkr = (n) => money(n, 'PKR');
 
 // What each slip actually pays out.
 //
@@ -24,94 +26,211 @@ export function payslipFigures(salary) {
   return { base, extra, loan, gross: base + extra, net: base + extra - loan };
 }
 
-const line = (doc, y) => doc
-  .moveTo(50, y).lineTo(545, y).lineWidth(0.5).strokeColor(LINE).stroke();
+// A short, stable reference someone can quote when they query a slip.
+const slipRef = (salary) => {
+  const id = String(salary._id || '').slice(-6).toUpperCase();
+  const m = String(salary.month).padStart(2, '0');
+  return id ? `PS-${salary.year}${m}-${id}` : `PS-${salary.year}${m}`;
+};
 
-function row(doc, y, label, value, { bold = false, size = 10 } = {}) {
-  doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size).fillColor(bold ? INK : MUTED);
-  doc.text(label, 50, y, { width: 300 });
-  doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fillColor(INK);
-  doc.text(value, 350, y, { width: 195, align: 'right' });
-  return y + (size + 8);
+// A row of the earnings statement: description left, figure right.
+function line(doc, y, text, value, { strong = false, negative = false, note } = {}) {
+  doc.font(strong ? BOLD : FONT).fontSize(10).fillColor(strong ? INK : INK_2)
+    .text(text, M, y, { width: CONTENT * 0.62, lineBreak: false });
+  if (note) {
+    doc.font(FONT).fontSize(8).fillColor(MUTED)
+      .text(note, M, y + 12, { width: CONTENT * 0.62, lineBreak: false });
+  }
+  doc.font(strong ? BOLD : FONT).fontSize(10).fillColor(negative ? BAD : INK)
+    .text(value, M + CONTENT * 0.62, y, { width: CONTENT * 0.38, align: 'right' });
+  return y + (note ? 28 : 18);
 }
 
-// Draws one payslip onto the page the document is currently on. Kept separate
-// from document creation so a month's worth can be written into one file.
+/** Label over value, for the employee grid. */
+function detail(doc, key, value, x, y, width) {
+  doc.font(FONT).fontSize(8).fillColor(MUTED)
+    .text(String(key).toUpperCase(), x, y, { width, characterSpacing: 0.6, lineBreak: false });
+  doc.font(BOLD).fontSize(10).fillColor(INK)
+    .text(value == null || value === '' ? '—' : String(value), x, y + 11, { width });
+  return y + 11 + doc.heightOfString(String(value || '—'), { width });
+}
+
+/**
+ * Draws one payslip onto the page the document is currently on.
+ *
+ * Kept separate from document creation so a whole month can be written into a
+ * single file, one slip per page.
+ *
+ * Everybody on the payroll works for Mount Pixels, so the letterhead is fixed
+ * rather than taken from whichever brand a caller passes.
+ */
 export function drawPayslip(doc, salary) {
   const emp = salary.employee || {};
   const f = payslipFigures(salary);
   const period = `${MONTHS[(Number(salary.month) || 1) - 1]} ${salary.year}`;
+  const accent = HOUSE.accent;
+  const logo = houseLogo();
 
-  doc.font('Helvetica-Bold').fontSize(18).fillColor(INK).text('Payslip', 50, 50);
-  doc.font('Helvetica').fontSize(10).fillColor(MUTED).text(period, 50, 72);
+  topBand(doc, accent);
 
-  doc.font('Helvetica-Bold').fontSize(11).fillColor(INK)
-    .text('MinuteSheet', 350, 50, { width: 195, align: 'right' });
-  doc.font('Helvetica').fontSize(9).fillColor(MUTED)
-    .text(`Issued ${new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`,
-      350, 66, { width: 195, align: 'right' });
+  // ── Letterhead ────────────────────────────────────────────────────────────
+  const top = M;
+  let leftBottom = top;
 
-  line(doc, 95);
-
-  let y = 112;
-  doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text('Employee', 50, y);
-  y += 20;
-  y = row(doc, y, 'Name', emp.Name || emp.name || '—');
-  if (emp.designation) y = row(doc, y, 'Designation', emp.designation);
-  y = row(doc, y, 'Pay period', period);
-
-  y += 10;
-  line(doc, y);
-  y += 16;
-
-  doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text('Attendance', 50, y);
-  y += 20;
-  y = row(doc, y, 'Total working days', String(salary.totalWorkingDays ?? '—'));
-  y = row(doc, y, 'Days present', String(salary.presentDays ?? '—'));
-
-  y += 10;
-  line(doc, y);
-  y += 16;
-
-  doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text('Earnings', 50, y);
-  y += 20;
-  y = row(doc, y, 'Basic pay for days worked', money(f.base));
-  if (f.extra) {
-    y = row(doc, y, salary.additionalAmountReason || 'Additional', money(f.extra));
+  if (logo) {
+    try {
+      doc.image(logo, M, top, { fit: [150, 50] });
+      leftBottom = top + 56;
+    } catch {
+      doc.font(BOLD).fontSize(16).fillColor(accent).text(HOUSE.name.toUpperCase(), M, top);
+      leftBottom = top + 22;
+    }
+  } else {
+    doc.font(BOLD).fontSize(16).fillColor(accent).text(HOUSE.name.toUpperCase(), M, top);
+    leftBottom = top + 22;
   }
-  y = row(doc, y, 'Gross pay', money(f.gross), { bold: true });
+
+  doc.font(FONT).fontSize(7.5).fillColor(MUTED)
+    .text(HOUSE.tagline, M, leftBottom, { width: 260, characterSpacing: 0.9, lineBreak: false });
+  leftBottom += 14;
+
+  doc.font(BOLD).fontSize(21).fillColor(INK)
+    .text('SALARY SLIP', M, top - 2, { width: CONTENT, align: 'right', characterSpacing: 1.6 });
+
+  doc.font(BOLD).fontSize(11).fillColor(accent)
+    .text(period, M, top + 26, { width: CONTENT, align: 'right' });
+
+  doc.font(FONT).fontSize(8.5).fillColor(MUTED)
+    .text(`${slipRef(salary)}  ·  issued ${longDate(new Date())}`, M, top + 42, {
+      width: CONTENT, align: 'right',
+    });
+
+  let y = Math.max(leftBottom, top + 58) + 12;
+  rule(doc, y, { color: accent, width: 1.6 });
+  y += 22;
+
+  // ── Who it is for, and where the money goes ──────────────────────────────
+  const gridH = 92;
+  panel(doc, M, y, CONTENT, gridH, { fill: WASH, border: RULE_SOFT });
+
+  const colW = (CONTENT - 60) / 2;
+  const colA = M + 20;
+  const colB = M + 20 + colW + 20;
+
+  detail(doc, 'Employee', emp.Name || emp.name, colA, y + 16, colW);
+  detail(doc, 'Designation', emp.designation, colA, y + 50, colW);
+  detail(doc, 'Bank', emp.bankName, colB, y + 16, colW);
+  detail(doc, 'Account number', emp.accountNumber, colB, y + 50, colW);
+
+  y += gridH + 20;
+
+  // ── Attendance, as the thing the basic pay is worked out from ────────────
+  const present = Number(salary.presentDays) || 0;
+  const total = Number(salary.totalWorkingDays) || 0;
+  const third = CONTENT / 3;
+
+  label(doc, 'Days present', M, y);
+  doc.font(BOLD).fontSize(11).fillColor(present < total && total ? BAD : INK)
+    .text(total ? `${present} of ${total}` : '—', M, y + 12, { width: third - 10, lineBreak: false });
+
+  label(doc, 'Monthly salary', M + third, y);
+  doc.font(BOLD).fontSize(11).fillColor(INK)
+    .text(emp.salary ? pkr(emp.salary) : '—', M + third, y + 12, { width: third - 10, lineBreak: false });
+
+  label(doc, 'Joined', M + third * 2, y);
+  doc.font(BOLD).fontSize(11).fillColor(INK)
+    .text(emp.joiningDate ? shortDate(emp.joiningDate) : '—', M + third * 2, y + 12, {
+      width: third - 10, lineBreak: false,
+    });
+
+  y += 40;
+  rule(doc, y, { color: RULE_SOFT });
+  y += 20;
+
+  // ── What it adds up to ───────────────────────────────────────────────────
+  label(doc, 'Earnings', M, y, { color: INK });
+  rule(doc, y + 12, { color: RULE });
+  y += 26;
+
+  y = line(doc, y, 'Basic pay', pkr(f.base), {
+    note: total
+      ? `${present} of ${total} days at ${pkr(Math.round((Number(emp.salary) || 0) / (total || 1)))} a day`
+      : null,
+  });
+  if (f.extra) {
+    y = line(doc, y, 'Additional payment', pkr(f.extra), { note: salary.additionalAmountReason || null });
+  }
+  rule(doc, y + 1, { color: RULE });
+  y += 10;
+  y = line(doc, y, 'Gross pay', pkr(f.gross), { strong: true });
 
   if (f.loan) {
+    y += 12;
+    label(doc, 'Deductions', M, y, { color: INK });
+    rule(doc, y + 12, { color: RULE });
+    y += 26;
+    y = line(doc, y, 'Loan repayment', `- ${pkr(f.loan)}`, { negative: true });
+    rule(doc, y + 1, { color: RULE });
     y += 10;
-    line(doc, y);
-    y += 16;
-    doc.font('Helvetica-Bold').fontSize(11).fillColor(INK).text('Deductions', 50, y);
-    y += 20;
-    y = row(doc, y, 'Loan repayment', `- ${money(f.loan)}`);
+    y = line(doc, y, 'Total deductions', `- ${pkr(f.loan)}`, { strong: true, negative: true });
   }
 
-  y += 12;
-  doc.rect(50, y, 495, 40).fillColor('#f5f6f8').fill();
-  doc.font('Helvetica-Bold').fontSize(12).fillColor(INK).text('Net pay', 64, y + 14);
-  doc.font('Helvetica-Bold').fontSize(14).fillColor(INK)
-    .text(money(f.net), 350, y + 12, { width: 181, align: 'right' });
+  // ── Net pay ──────────────────────────────────────────────────────────────
+  y += 16;
+  const barH = 52;
+  panel(doc, M, y, CONTENT, barH, { fill: WASH, border: null, accentEdge: accent });
 
-  doc.font('Helvetica').fontSize(8).fillColor(MUTED).text(
-    'This is a computer-generated document. No signature is required.',
-    50, 760, { width: 495, align: 'center' },
-  );
+  doc.font(BOLD).fontSize(10).fillColor(INK_2)
+    .text('NET PAY', M + 20, y + 15, { width: 200, characterSpacing: 1.2, lineBreak: false });
+  doc.font(FONT).fontSize(8).fillColor(MUTED)
+    .text(`for ${period}`, M + 20, y + 30, { width: 200, lineBreak: false });
+  doc.font(BOLD).fontSize(19).fillColor(f.net > 0 ? OK : INK)
+    .text(pkr(f.net), M + CONTENT / 2, y + 17, { width: CONTENT / 2 - 20, align: 'right' });
+
+  y += barH + 18;
+
+  // A payslip is a statement, not a request — one line saying what it is.
+  if (y < FOOTER_TOP - 24) {
+    doc.font(FONT).fontSize(8.5).fillColor(MUTED)
+      .text(
+        'Paid by bank transfer to the account above. Please raise anything that looks wrong with accounts within seven days.',
+        M, y, { width: CONTENT },
+      );
+  }
 }
 
 export function buildPayslipDocument(salaries) {
-  const doc = new PDFDocument({ size: 'A4', margin: 50 });
+  const doc = new PDFDocument({
+    size: 'A4',
+    margin: M,
+    bufferPages: true,     // needed for "page x of y"
+    info: {
+      Title: salaries.length === 1
+        ? `Salary slip — ${salaries[0]?.employee?.Name || 'Employee'}`
+        : 'Salary slips',
+      Author: HOUSE.name,
+      Subject: 'Salary slip',
+    },
+  });
+
   salaries.forEach((salary, i) => {
     if (i > 0) doc.addPage();
     drawPayslip(doc, salary);
   });
+
   if (salaries.length === 0) {
-    doc.font('Helvetica').fontSize(11).fillColor(MUTED)
-      .text('No salaries were found for this period.', 50, 100);
+    topBand(doc, HOUSE.accent);
+    doc.font(BOLD).fontSize(16).fillColor(HOUSE.accent).text(HOUSE.name.toUpperCase(), M, M);
+    doc.font(FONT).fontSize(10).fillColor(MUTED)
+      .text('No salaries were found for this period.', M, M + 60, { width: CONTENT });
   }
+
+  stampFooters(doc, {
+    left: HOUSE.name,
+    note: 'This is a computer-generated document. No signature is required.',
+    contact: houseContact(),
+  });
+
   doc.end();
   return doc;
 }
@@ -122,4 +241,3 @@ export const payslipFileName = (salary) => {
   return `payslip-${name}-${MONTHS[(Number(salary.month) || 1) - 1]}-${salary.year}.pdf`;
 };
 
-export { MONTHS };

@@ -867,7 +867,7 @@ export const getChatContacts = async (req, res) => {
       if (canMessageClients) {
         // Admin can see ALL clients in contact list
         clients = await Client.find()
-          .select('name email phone')
+          .select('name email phone companyName company brand clientId status')
           .sort({ name: 1 });
       }
     } else if (req.user) {
@@ -895,7 +895,7 @@ export const getChatContacts = async (req, res) => {
 
         if (assignedClientIds.length > 0) {
           clients = await Client.find({ _id: { $in: assignedClientIds } })
-            .select('name email phone')
+            .select('name email phone companyName company brand clientId status')
             .sort({ name: 1 });
         }
       }

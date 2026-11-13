@@ -1,16 +1,6 @@
 import express from 'express';
 import {
-  createInvoice,
-  getInvoices,
-  deleteInvoice,
-  syncInvoicePaypalStatus,
-  sendInvoiceEmail,
-  paypalInvoiceWebhook,
-  createPaypalInvoiceForExisting,
-  markInvoicePaid,
-  resyncInvoiceToFinance,
-  matchInvoiceClient,
-  assignInvoiceToClient,
+  createInvoice, getInvoices, deleteInvoice, syncInvoicePaypalStatus, sendInvoiceEmail, paypalInvoiceWebhook, createPaypalInvoiceForExisting, markInvoicePaid, resyncInvoiceToFinance, matchInvoiceClient, assignInvoiceToClient, getInvoicePdf,
 } from '../controllers/InvoiceController.js';
 import { authMiddleware } from '../middleware/authMiddleware.js';
 
@@ -19,6 +9,7 @@ const router = express.Router();
 router.post('/webhook/paypal', paypalInvoiceWebhook);           // Public — PayPal webhook
 router.post('/', authMiddleware, createInvoice);
 router.get('/', authMiddleware, getInvoices);
+router.get('/:id/pdf', authMiddleware, getInvoicePdf);
 router.delete('/:id', authMiddleware, deleteInvoice);
 router.get('/:id/sync-paypal', authMiddleware, syncInvoicePaypalStatus);
 router.post('/:id/create-paypal', authMiddleware, createPaypalInvoiceForExisting);

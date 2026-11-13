@@ -13,6 +13,7 @@ import { createAndSendInvoice, getPaypalInvoiceStatus, cancelPaypalInvoice, getP
 import { createAndSendStripeInvoice, getStripeInvoiceStatus, cancelStripeInvoice, getStripeInvoiceFee, constructStripeEvent } from '../services/stripeService.js';
 import StripeAccount from '../model/StripeAccount.js';
 import { decryptSecret } from '../utils/secretBox.js';
+import { buildInvoiceDocument, invoiceFileName } from '../services/invoicePdf.js';
 import { resolveStripeForUser, resolveStripeForInvoice } from './StripeAccountController.js';
 import { getIO } from '../socket.js';
 
@@ -1362,5 +1363,39 @@ export const publicInvoiceView = async (req, res) => {
   } catch (err) {
     console.error('publicInvoiceView error:', err);
     res.status(500).json({ message: 'Error loading invoice', error: err.message });
+  }
+};
+
+// GET /api/invoices/:id/pdf — for staff.
+export const getInvoicePdf = async (req, res) => {
+  try {
+    const filter = { _id: req.params.id };
+    if (req.user.Role !== 'Admin') filter.createdBy = req.user._id;
+
+    const invoice = await Invoice.findOne(filter);
+    if (!invoice) return res.status(404).json({ message: 'Invoice not found' });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${invoiceFileName(invoice)}"`);
+    buildInvoiceDocument(invoice).pipe(res);
+  } catch (err) {
+    res.status(500).json({ message: 'Error building the invoice PDF', error: err.message });
+  }
+};
+
+// GET /api/invoice-view/:slug/pdf — the download on the public invoice page.
+// No auth: the slug is the credential, exactly as for the page itself.
+export const getPublicInvoicePdf = async (req, res) => {
+  try {
+    const invoice = await Invoice.findOne({ publicSlug: req.params.slug });
+    if (!invoice || invoice.provider !== 'manual') {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${invoiceFileName(invoice)}"`);
+    buildInvoiceDocument(invoice).pipe(res);
+  } catch (err) {
+    res.status(500).json({ message: 'Error building the invoice PDF', error: err.message });
   }
 };
