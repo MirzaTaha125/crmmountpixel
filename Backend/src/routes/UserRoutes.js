@@ -1,5 +1,5 @@
 import express from "express";
-import { createUser, getUsers, updateUser, deleteUser, getUser, loginUser, logoutUser } from "../controllers/UserController.js";
+import { createUser, getUsers, updateUser, deleteUser, getUser, loginUser, logoutUser, setUserStatus } from "../controllers/UserController.js";
 import { authMiddleware, staffOnly, adminOnly } from "../middleware/authMiddleware.js";
 import { requirePermission } from "../middleware/permissionMiddleware.js";
 
@@ -20,6 +20,8 @@ router.get("/:id", authMiddleware, staffOnly, getUser)
 // administrator action.
 router.post("/", authMiddleware, staffOnly, adminOnly, createUser)
 router.put("/:id", authMiddleware, staffOnly, adminOnly, updateUser)
+// Switch an account off or back on (affiliated accounts included).
+router.put("/:id/status", authMiddleware, staffOnly, adminOnly, setUserStatus)
 router.delete("/:id", authMiddleware, staffOnly, adminOnly, deleteUser)
 
 export default router;

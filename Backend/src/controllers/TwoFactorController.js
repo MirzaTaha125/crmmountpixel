@@ -324,6 +324,15 @@ export async function verify2FALogin(req, res) {
       });
     }
 
+    // Deactivated between the password step and this one. Same answer as a
+    // failed sign-in, for the same reason (see LOGIN_FAILED).
+    if (user.isActive === false) {
+      return res.status(401).json({
+        message: 'Your email or password is incorrect.',
+        error: 'Your email or password is incorrect.',
+      });
+    }
+
     if (!user.twoFactorEnabled || !user.twoFactorVerified) {
       console.error('2FA not enabled for user:', userId);
       return res.status(400).json({ 

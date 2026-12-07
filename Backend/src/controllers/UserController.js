@@ -7,6 +7,11 @@ import UserPermission from "../model/UserPermission.js";
 import jwt from "jsonwebtoken";
 import { encrypt } from "../utils/encryption.js";
 import { logUserAction, logActivity } from "../services/activityLogService.js";
+import { getIO } from "../socket.js";
+
+// The one answer to every failed sign-in — unknown email, wrong password, or
+// an inactive account — so none of them can be told apart from outside.
+export const LOGIN_FAILED = "Your email or password is incorrect.";
 
 export async function getUsers(req, res) {
   try {
@@ -321,6 +326,62 @@ export async function deleteUser(req, res) {
   }
 }
 
+// PUT /api/users/:id/status  { active: boolean }
+//
+// Switches an account off (or back on) without deleting anything: affiliated
+// accounts included. Off means no sign-in, and any open session ends on its
+// next request (authMiddleware) and its live connection is closed here.
+export async function setUserStatus(req, res) {
+  try {
+    if (typeof req.body?.active !== 'boolean') {
+      return res.status(400).json({ message: "Say whether the account should be active." });
+    }
+    const active = req.body.active;
+    const user = await User.findById(req.params.id).select('-Password -Confirm_Password -workPassword');
+    if (!user) return res.status(404).json({ message: "User not found" });
+
+    if (!active) {
+      if (String(user._id) === String(req.user._id)) {
+        return res.status(400).json({ message: "You can't deactivate your own account." });
+      }
+      // Never leave the system without anyone who can switch accounts back on.
+      if (user.Role === 'Admin') {
+        const otherAdmins = await User.countDocuments({
+          _id: { $ne: user._id }, Role: 'Admin', isActive: { $ne: false },
+        });
+        if (otherAdmins === 0) {
+          return res.status(400).json({ message: "This is the only active administrator. Make someone else an administrator first." });
+        }
+      }
+    }
+
+    if ((user.isActive !== false) === active) {
+      return res.status(200).json({ message: active ? "Already active" : "Already inactive", user });
+    }
+
+    user.isActive = active;
+    user.deactivatedAt = active ? null : new Date();
+    user.deactivatedBy = active ? null : req.user._id;
+    await user.save();
+
+    if (!active) {
+      try { getIO().in(String(user._id)).disconnectSockets(true); } catch { /* socket not up — nothing to close */ }
+    }
+
+    await logUserAction(
+      req.user._id,
+      active ? 'user_activated' : 'user_deactivated',
+      `${active ? 'Activated' : 'Deactivated'} ${user.isAffiliate ? 'affiliated account' : 'user'}: ${user.First_Name} ${user.Last_Name} (${user.Email})`,
+      { userId: user._id, email: user.Email, role: user.Role, isAffiliate: !!user.isAffiliate },
+      req
+    );
+
+    res.status(200).json({ message: active ? "Account activated" : "Account deactivated", user });
+  } catch (error) {
+    res.status(500).json({ message: "Error changing the account status", error: error.message });
+  }
+}
+
 export async function loginUser(req, res) {
   try {
     const { Email, Password } = req.body;
@@ -401,8 +462,8 @@ export async function loginUser(req, res) {
       });
 
       return res.status(401).json({
-        message: "Authentication failed",
-        error: "Invalid email or password"
+        message: LOGIN_FAILED,
+        error: LOGIN_FAILED
       });
     }
 
@@ -422,8 +483,29 @@ export async function loginUser(req, res) {
       });
 
       return res.status(401).json({
-        message: "Authentication failed",
-        error: "Invalid email or password"
+        message: LOGIN_FAILED,
+        error: LOGIN_FAILED
+      });
+    }
+
+    // Right password, switched-off account. Answered exactly like a wrong
+    // password (same status, same words), so the reply never reveals that the
+    // account exists or that it was switched off. The real reason is in the
+    // activity log for administrators.
+    if (user.isActive === false) {
+      await logActivity({
+        userId: user._id,
+        action: 'user_login_blocked_inactive',
+        entityType: 'User',
+        entityId: user._id,
+        description: `Sign-in refused, account inactive: ${user.First_Name} ${user.Last_Name} (${user.Email})`,
+        details: { userId: user._id, email: user.Email },
+        module: 'Authentication',
+        req
+      });
+      return res.status(401).json({
+        message: LOGIN_FAILED,
+        error: LOGIN_FAILED
       });
     }
 

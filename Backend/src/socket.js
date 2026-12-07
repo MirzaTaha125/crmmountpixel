@@ -66,6 +66,9 @@ export const initSocket = (server) => {
                 if (!user) {
                     return next(new Error('Authentication error: User not found'));
                 }
+                if (user.isActive === false) {
+                    return next(new Error('Authentication error: Account deactivated'));
+                }
                 socket.user = user;
                 socket.crmClient = null;
                 socket.userId = user._id.toString();

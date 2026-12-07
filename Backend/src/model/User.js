@@ -46,6 +46,23 @@ const userSchema = new mongoose.Schema({
         type: Boolean,
         default: false
     },
+    // An inactive account cannot sign in, and any session it already has stops
+    // working on its next request. Nothing is deleted, so it can be switched
+    // back on. Older records have no value here — they count as active, so
+    // always test `isActive === false`, never `!isActive`.
+    isActive:{
+        type: Boolean,
+        default: true
+    },
+    deactivatedAt:{
+        type: Date,
+        default: null
+    },
+    deactivatedBy:{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        default: null
+    },
     // The percentage of what they collect that is ours. Snapshotted onto each
     // link at creation, so changing it later never rewrites past earnings.
     commissionPercent:{

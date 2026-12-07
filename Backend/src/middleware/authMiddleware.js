@@ -31,6 +31,11 @@ export const authMiddleware = async (req, res, next) => {
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
+    // Deactivated after signing in: the token is still valid, the account is
+    // not. 401 makes the frontend end the session straight away.
+    if (user.isActive === false) {
+      return res.status(401).json({ message: "This account has been deactivated.", code: "ACCOUNT_INACTIVE" });
+    }
 
     req.user = user;
     req.client = null; // Clear client if it's a user
@@ -73,7 +78,9 @@ export const optionalAuth = async (req, res, next) => {
     if (decoded.type === 'Client') {
       req.client = await Client.findById(decoded.id).select("-password");
     } else {
-      req.user = await User.findById(decoded.id).select("-Password -Confirm_Password");
+      const user = await User.findById(decoded.id).select("-Password -Confirm_Password");
+      // A deactivated account is treated as nobody, not as the acting user.
+      if (user && user.isActive !== false) req.user = user;
     }
   } catch {
     // Invalid/expired token — proceed as unauthenticated rather than rejecting.
