@@ -288,6 +288,72 @@ export async function getPaymentLinkTotals(paymentLinkId, secretKey) {
   return { paidCount, paidAmount };
 }
 
+/**
+ * The first completed payment against a payment link, with its fee.
+ *
+ * A payment link has no status of its own — it is either open or closed — so
+ * the only evidence that it was paid is a completed checkout session. This
+ * returns the earliest one, since a link raised for a single invoice is paid
+ * once, and that payment is the one the invoice should record.
+ *
+ * Returns null when nothing has been paid yet. Amounts are in major units.
+ */
+export async function getStripePaymentLinkPayment(paymentLinkId, secretKey) {
+  // Without an id, listing sessions returns every session on the account —
+  // and the first paid one would be read as payment of whatever we were asked
+  // about. Refuse rather than answer from somebody else's money.
+  if (!paymentLinkId) return null;
+
+  const stripe = getStripe(secretKey);
+
+  let earliest = null;
+  for await (const session of stripe.checkout.sessions.list({
+    payment_link: paymentLinkId,
+    limit: 100,
+    expand: ['data.payment_intent'],
+  })) {
+    if (session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required') continue;
+    if (!earliest || (session.created || 0) < (earliest.created || 0)) earliest = session;
+  }
+
+  if (!earliest) return null;
+
+  const paidAt = new Date((earliest.created || Math.floor(Date.now() / 1000)) * 1000);
+  const amount = (earliest.amount_total || 0) / 100;
+
+  // The fee lives on the balance transaction behind the charge. Expanding that
+  // far in a list call is fragile, so it is fetched separately and treated as
+  // optional — a missing fee must never stop a payment being recorded.
+  let fee = null;
+  let netAmount = null;
+  try {
+    const intent = earliest.payment_intent;
+    const chargeId = typeof intent === 'object' ? intent?.latest_charge : null;
+    if (chargeId) {
+      const charge = await stripe.charges.retrieve(
+        typeof chargeId === 'string' ? chargeId : chargeId.id,
+        { expand: ['balance_transaction'] },
+      );
+      const bt = charge?.balance_transaction;
+      if (bt && typeof bt !== 'string') {
+        fee = (bt.fee || 0) / 100;
+        netAmount = (bt.net || 0) / 100;
+      }
+    }
+  } catch (e) {
+    console.error('getStripePaymentLinkPayment fee lookup failed:', e?.message);
+  }
+
+  return {
+    sessionId: earliest.id,
+    paidAt,
+    amount,
+    fee,
+    netAmount,
+    currency: earliest.currency || 'usd',
+  };
+}
+
 /** Stops a payment link accepting further payments. Existing ones are kept. */
 export async function deactivateStripePaymentLink(paymentLinkId, secretKey) {
   const stripe = getStripe(secretKey);

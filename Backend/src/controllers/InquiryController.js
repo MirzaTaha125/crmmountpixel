@@ -250,11 +250,13 @@ export const updateInquiry = async (req, res) => {
     const updateData = {};
 
     // Only update provided fields
-    if (req.body.name !== undefined) updateData.name = req.body.name.trim();
-    if (req.body.email !== undefined) updateData.email = req.body.email.trim();
-    if (req.body.phone !== undefined) updateData.phone = req.body.phone.trim();
-    if (req.body.reason !== undefined) updateData.reason = req.body.reason.trim();
-    if (req.body.message !== undefined) updateData.message = req.body.message.trim();
+    // Trimmed defensively: a field cleared in a form can arrive as null, and
+    // null.trim() would answer a legitimate edit with a 500.
+    if (req.body.name !== undefined) updateData.name = (req.body.name || '').trim();
+    if (req.body.email !== undefined) updateData.email = (req.body.email || '').trim();
+    if (req.body.phone !== undefined) updateData.phone = (req.body.phone || '').trim();
+    if (req.body.reason !== undefined) updateData.reason = (req.body.reason || '').trim();
+    if (req.body.message !== undefined) updateData.message = (req.body.message || '').trim();
     if (req.body.brand !== undefined) updateData.brand = req.body.brand?.trim() || '';
     if (req.body.businessName !== undefined) updateData.businessName = req.body.businessName?.trim() || '';
     if (req.body.serviceWebsite !== undefined) updateData.serviceWebsite = !!req.body.serviceWebsite;

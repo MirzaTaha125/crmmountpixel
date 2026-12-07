@@ -53,10 +53,22 @@ const invoiceSchema = new mongoose.Schema({
   // reach for whichever key happens to be current — and silently talk to the
   // wrong Stripe account once more than one is in play.
   stripeAccountId:     { type: mongoose.Schema.Types.ObjectId, ref: 'StripeAccount', default: null },
+
+  // Which of the two things Stripe was asked for:
+  //   'invoice' — a real Stripe Invoice. Stripe emails the client, chases it,
+  //               and keeps its own record alongside ours.
+  //   'link'    — a payment link. No customer, nothing emailed by Stripe: a URL
+  //               that can be sent anywhere and paid by whoever opens it.
+  // Only meaningful when provider === 'stripe'.
+  stripeMode:          { type: String, enum: ['invoice', 'link'], default: 'invoice' },
   stripeInvoiceId:     { type: String },
   stripeInvoiceUrl:    { type: String },
   stripeInvoiceStatus: { type: String },
   stripeFee:           { type: Number },
+  // Payment-link mode. There is no Stripe invoice behind these, so payment is
+  // read from the link's checkout sessions instead of an invoice status.
+  stripePaymentLinkId:  { type: String },
+  stripePaymentLinkUrl: { type: String },
 
   // Manual invoice fields
   manualPaymentMethod:           { type: String, default: '' }, // 'Cheque' | 'Wire' | 'Online' | 'Zelle' | 'Taptap' | 'Cashapp'

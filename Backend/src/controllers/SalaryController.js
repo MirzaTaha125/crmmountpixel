@@ -17,6 +17,17 @@ function resolvePeriod({ month, year }) {
   };
 }
 
+// The day the salary was paid, from the form's "Paid on" field. A bare
+// YYYY-MM-DD is pinned to midday UTC so it stays the same calendar day in
+// Pakistan and on a server running in any other zone. Returns null when nothing
+// usable was sent, so the caller decides the fallback.
+function parsePaidOn(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value));
+  const d = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], 12)) : new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 // Pay for days worked only. The additional amount is stored in its own field
 // and added once, when totals are shown — never folded in here.
 const basePay = (emp, totalWorkingDays, presentDays) =>
@@ -26,19 +37,29 @@ const basePay = (emp, totalWorkingDays, presentDays) =>
 // stamp the result on it. Failures are logged, not thrown: the salary itself is
 // already saved and must not be lost because a loan update hiccuped.
 async function attachLoanDeductions(salary, overrideTotal) {
+  // Gross for the period: base + additional (kept separate on new records).
+  const gross = (salary.salaryAmount || 0) + (salary.additionalAmount || 0);
+  const hasOverride = overrideTotal !== undefined && overrideTotal !== null && overrideTotal !== '';
   try {
     const { total, split } = await applyLoanDeductions({
       employeeId: salary.employee,
       salaryId: salary._id,
       month: salary.month,
       year: salary.year,
-      // Gross for the period: base + additional (kept separate on new records).
-      maxDeductible: (salary.salaryAmount || 0) + (salary.additionalAmount || 0),
+      maxDeductible: gross,
       overrideTotal,
     });
     // Always written back, not just when positive: an admin who sets the
     // deduction to 0 must see it land as 0, not keep a stale figure.
-    salary.loanDeduction = total;
+    //
+    // A typed amount is taken in full (up to gross pay) even when no loan on
+    // record can absorb all of it — an advance that was never entered as a
+    // loan, or more than the balance. The part matched to loans is recorded on
+    // them; the rest is still a deduction on this salary and its payslip.
+    // Previously that remainder silently became 0.
+    salary.loanDeduction = hasOverride
+      ? Math.min(gross, Math.max(total, Math.max(0, Math.round(Number(overrideTotal) || 0))))
+      : total;
     salary.loanDeductions = split;
     await salary.save();
   } catch (err) {
@@ -78,6 +99,8 @@ export async function createSalary(req, res) {
       employee,
       month,
       year,
+      // Not sent (e.g. the old frontend) means it is being paid now.
+      paidOn: parsePaidOn(req.body.paidOn) || new Date(),
       totalWorkingDays,
       presentDays,
       salaryAmount: basePay(emp, totalWorkingDays, presentDays),
@@ -112,6 +135,7 @@ export async function createBulkSalary(req, res) {
         employee,
         month,
         year,
+        paidOn: parsePaidOn(item.paidOn) || new Date(),
         totalWorkingDays,
         presentDays,
         salaryAmount: basePay(emp, totalWorkingDays, presentDays),
@@ -203,6 +227,11 @@ export async function updateSalary(req, res) {
       const { month, year } = resolvePeriod({ month: req.body.month ?? salary.month, year: req.body.year ?? salary.year });
       salary.month = month;
       salary.year = year;
+    }
+    if (req.body.paidOn !== undefined) {
+      const paidOn = parsePaidOn(req.body.paidOn);
+      if (req.body.paidOn && !paidOn) return res.status(400).json({ message: "Paid on isn't a valid date." });
+      if (paidOn) salary.paidOn = paidOn;
     }
 
     // Days or the employee's rate may have changed — the stored amount is

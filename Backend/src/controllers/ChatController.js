@@ -840,7 +840,13 @@ export const getChatContacts = async (req, res) => {
           .select('First_Name Last_Name Email Role workEmailName')
           .sort({ First_Name: 1, Last_Name: 1 });
       } else {
-        users = [];
+        // Nobody is assigned to this client yet. Handing back an empty list
+        // leaves them with a messaging screen they cannot use at all, so they
+        // fall back to the administrators — who can always answer, and can
+        // pass it on to whoever ends up looking after the account.
+        users = await User.find({ Role: 'Admin' })
+          .select('First_Name Last_Name Email Role workEmailName')
+          .sort({ First_Name: 1, Last_Name: 1 });
       }
 
       // Clients don't see other clients

@@ -2,8 +2,13 @@ import mongoose from "mongoose";
 
 const salarySchema = new mongoose.Schema({
   employee: { type: mongoose.Schema.Types.ObjectId, ref: 'Employee', required: true },
-  month: { type: Number, required: true }, // 1-12
+  month: { type: Number, required: true }, // 1-12 — the period the salary is FOR
   year: { type: Number, required: true },
+  // The day the salary was actually paid. November's salary is usually paid in
+  // December, and the expense belongs to the month the money left — so the
+  // ledger row is dated from this, not from month/year. Null on records made
+  // before it existed; those keep their old expense date.
+  paidOn: { type: Date, default: null },
   totalWorkingDays: { type: Number, required: true },
   presentDays: { type: Number, required: true },
   salaryAmount: { type: Number, required: true },

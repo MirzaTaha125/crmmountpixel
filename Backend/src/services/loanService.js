@@ -23,8 +23,14 @@ const periodIndex = (month, year) => Number(year) * 12 + Number(month);
 // number that gets taken. Returns the loan documents alongside the split so the
 // caller can save them without a second query.
 export async function planLoanDeductions({ employeeId, month, year, maxDeductible, overrideTotal }) {
-  const loans = await Loan.find({ employee: employeeId, status: 'active' }).sort({ createdAt: 1 });
   const current = periodIndex(month, year);
+  // Oldest first, but loans already due this period come before ones whose
+  // schedule starts later — those are only reached by a typed amount (below),
+  // and only once the loans that are due have taken their share.
+  const loans = (await Loan.find({ employee: employeeId, status: 'active' }).sort({ createdAt: 1 }))
+    .map((loan, i) => ({ loan, i, due: periodIndex(loan.startMonth, loan.startYear) <= current }))
+    .sort((a, b) => (a.due === b.due ? a.i - b.i : a.due ? -1 : 1))
+    .map(({ loan }) => loan);
 
   // null/undefined means "work it out from the loans"; 0 is a real instruction
   // to take nothing this month.
@@ -37,7 +43,11 @@ export async function planLoanDeductions({ employeeId, month, year, maxDeductibl
 
   for (const loan of loans) {
     if (budget <= 0) break;
-    if (periodIndex(loan.startMonth, loan.startYear) > current) continue;
+    // The start month only gates the automatic installment. A typed amount is
+    // an explicit instruction, so it may come off a loan whose schedule starts
+    // later — e.g. a loan given in December, recovered from November's salary
+    // that is being paid in December.
+    if (!hasOverride && periodIndex(loan.startMonth, loan.startYear) > current) continue;
     if (loan.repayments.some(r => r.month === Number(month) && r.year === Number(year))) continue;
 
     const remaining = loan.remainingAmount;

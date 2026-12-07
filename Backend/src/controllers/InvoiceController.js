@@ -10,7 +10,7 @@ import { generateClientId } from './ClientController.js';
 import { sendEmail } from '../services/emailService.js';
 import { logActivity } from '../services/activityLogService.js';
 import { createAndSendInvoice, getPaypalInvoiceStatus, cancelPaypalInvoice, getPaypalInvoiceFee } from '../services/paypalService.js';
-import { createAndSendStripeInvoice, getStripeInvoiceStatus, cancelStripeInvoice, getStripeInvoiceFee, constructStripeEvent } from '../services/stripeService.js';
+import { createAndSendStripeInvoice, getStripeInvoiceStatus, cancelStripeInvoice, getStripeInvoiceFee, constructStripeEvent, createStripePaymentLink, getStripePaymentLinkPayment, deactivateStripePaymentLink } from '../services/stripeService.js';
 import StripeAccount from '../model/StripeAccount.js';
 import { decryptSecret } from '../utils/secretBox.js';
 import { buildInvoiceDocument, invoiceFileName } from '../services/invoicePdf.js';
@@ -245,6 +245,8 @@ export const createInvoice = async (req, res) => {
   try {
     const {
       clientId, inquiryId, clientName, clientEmail, title, amount, description, provider,
+      // Stripe: 'invoice' (Stripe emails and chases it) or 'link' (a URL to send)
+      stripeMode,
       // Manual invoice fields
       brandId, paymentAccountId, initialStatus, issuedDate, dueDate,
     } = req.body;
@@ -263,9 +265,14 @@ export const createInvoice = async (req, res) => {
       provider === 'manual' ? 'manual' :
       'paypal';
 
-    // Stripe requires an email to send the invoice to; PayPal is more forgiving.
+    // Stripe does two different jobs here. An invoice is addressed to someone,
+    // so it needs an email. A payment link is addressed to nobody — it is a URL
+    // — so an email is welcome (it prefills the checkout) but not required.
+    const selectedStripeMode = stripeMode === 'link' ? 'link' : 'invoice';
+
+    // PayPal is more forgiving about a missing email.
     // Manual invoices don't email — the admin shares the link/PDF themselves.
-    if (selectedProvider === 'stripe' && !clientEmail) {
+    if (selectedProvider === 'stripe' && selectedStripeMode === 'invoice' && !clientEmail) {
       return res.status(400).json({ message: 'clientEmail is required to send a Stripe invoice' });
     }
     if (selectedProvider === 'manual' && !brandId) {
@@ -355,6 +362,7 @@ export const createInvoice = async (req, res) => {
       invoiceNumber,
       status: wantsPaid ? 'Paid' : 'Pending',
       provider: selectedProvider,
+      stripeMode: selectedStripeMode,
       createdBy: req.user._id,
       // Dates — parse if the client sent them, else fall back to sensible defaults.
       issuedDate: issuedDate ? new Date(issuedDate) : new Date(),
@@ -381,7 +389,9 @@ export const createInvoice = async (req, res) => {
         let phNotes  = 'PayPal invoice created';
         if (selectedProvider === 'stripe') {
           phMethod = 'Stripe';
-          phNotes  = 'Stripe invoice created';
+          phNotes  = selectedStripeMode === 'link'
+            ? 'Stripe payment link created'
+            : 'Stripe invoice created';
         } else if (selectedProvider === 'manual') {
           phMethod = manualPaymentMethod || 'Other';
           phNotes  = wantsPaid
@@ -429,20 +439,42 @@ export const createInvoice = async (req, res) => {
         const { account, secretKey } = await resolveStripeForUser(req.user);
         if (account) invoice.stripeAccountId = account._id;
 
-        const s = await createAndSendStripeInvoice({
-          clientName, clientEmail, title, amount: numAmount, description,
-          invoiceNumber,   // pass CRM invoice number so both dashboards match
-          secretKey,
-        });
-        invoice.stripeInvoiceId     = s.invoiceId;
-        invoice.stripeInvoiceUrl    = s.invoiceUrl;
-        invoice.stripeInvoiceStatus = s.status;
-        await invoice.save();
-        // Defensive: if Stripe reports the invoice already paid at creation
-        // time (edge case), reflect it in the CRM immediately so we don't
-        // leave the row in a mismatched "provider paid / CRM pending" state.
-        if (s.status === 'paid') {
-          try { await syncInvoiceFromStripe(invoice); } catch { /* swallow */ }
+        if (selectedStripeMode === 'link') {
+          // One payment, then the link closes itself. A link raised against a
+          // single invoice that stayed open could be paid twice, and the second
+          // payment would have no invoice to belong to.
+          const link = await createStripePaymentLink({
+            service: title,
+            description,
+            amount: numAmount,
+            oneTime: true,
+            clientName,
+            clientEmail,
+            metadata: {
+              crmInvoiceId: String(invoice._id),
+              crmInvoiceNumber: invoiceNumber,
+            },
+            secretKey,
+          });
+          invoice.stripePaymentLinkId  = link.paymentLinkId;
+          invoice.stripePaymentLinkUrl = link.url;
+          await invoice.save();
+        } else {
+          const s = await createAndSendStripeInvoice({
+            clientName, clientEmail, title, amount: numAmount, description,
+            invoiceNumber,   // pass CRM invoice number so both dashboards match
+            secretKey,
+          });
+          invoice.stripeInvoiceId     = s.invoiceId;
+          invoice.stripeInvoiceUrl    = s.invoiceUrl;
+          invoice.stripeInvoiceStatus = s.status;
+          await invoice.save();
+          // Defensive: if Stripe reports the invoice already paid at creation
+          // time (edge case), reflect it in the CRM immediately so we don't
+          // leave the row in a mismatched "provider paid / CRM pending" state.
+          if (s.status === 'paid') {
+            try { await syncInvoiceFromStripe(invoice); } catch { /* swallow */ }
+          }
         }
       } catch (sErr) {
         // Stripe SDK errors carry richer info than .message alone — surface the full picture in logs.
@@ -452,7 +484,8 @@ export const createInvoice = async (req, res) => {
           sErr?.type ||
           sErr?.message ||
           'Unknown Stripe error';
-        console.error('[Stripe] invoice creation FAILED:', details, sErr?.raw?.code ? `(code=${sErr.raw.code})` : '');
+        const what = selectedStripeMode === 'link' ? 'payment link' : 'invoice';
+        console.error(`[Stripe] ${what} creation FAILED:`, details, sErr?.raw?.code ? `(code=${sErr.raw.code})` : '');
         providerWarning = `Stripe: ${details}`;
       }
     } else {
@@ -535,6 +568,11 @@ export const deleteInvoice = async (req, res) => {
     if (invoice.stripeInvoiceId && invoice.stripeInvoiceStatus !== 'paid') {
       await cancelStripeInvoice(invoice.stripeInvoiceId, await resolveStripeForInvoice(invoice));
     }
+    // A payment link outlives the invoice it was raised for unless it is closed
+    // here — it would stay payable by anyone who still has the URL.
+    if (invoice.stripePaymentLinkId && invoice.status !== 'Paid') {
+      await deactivateStripePaymentLink(invoice.stripePaymentLinkId, await resolveStripeForInvoice(invoice));
+    }
     // Remove PaymentHistory record
     if (invoice.invoiceNumber) {
       await PaymentHistory.deleteOne({ invoiceNumber: invoice.invoiceNumber });
@@ -603,49 +641,95 @@ async function syncInvoiceFromPaypal(invoice) {
 
 // Core Stripe status sync for ONE invoice. Mirrors syncInvoiceFromPaypal
 // so both providers behave identically from the caller's perspective.
+// Everything that has to happen once, and only once, when Stripe says the
+// money arrived. Both Stripe shapes end here: an invoice that reports itself
+// paid, and a payment link whose checkout session completed.
+async function applyStripePaid(invoice, { paidAt, fee, netAmount, notes }) {
+  const wasAlreadyPaid = invoice.status === 'Paid';
+
+  invoice.status = 'Paid';
+  if (!invoice.paidAt) invoice.paidAt = paidAt ? new Date(paidAt) : new Date();
+
+  const phUpdate = {
+    status: 'Completed',
+    paymentMethod: 'Stripe',
+    notes: notes || 'Marked paid via Stripe sync',
+  };
+
+  if (!invoice.stripeFee && typeof fee === 'number') {
+    invoice.stripeFee = fee;
+    if (typeof netAmount === 'number') invoice.netAmount = netAmount;
+    phUpdate.taxFee = fee;
+  } else if (invoice.stripeFee) {
+    phUpdate.taxFee = invoice.stripeFee;
+  }
+
+  await invoice.save();
+
+  if (!wasAlreadyPaid) {
+    // Convert inquiry → client BEFORE writing PH so it's linked from the start.
+    try { await convertInquiryClientOnPaid(invoice); }
+    catch (e) { console.error('inquiry conversion on Stripe paid failed:', e.message); }
+  }
+  // Upsert AFTER so PH gets the fresh clientId + brand — otherwise non-admin
+  // users' Finance page (filtered by assignments) wouldn't see the row.
+  await upsertPaymentHistoryFor(invoice, phUpdate);
+
+  if (!wasAlreadyPaid) {
+    await notifyAdmins({ clientName: invoice.clientName, amount: invoice.amount, invoiceNumber: invoice.invoiceNumber, title: invoice.title });
+    await emitInvoicePaid(invoice);
+  }
+}
+
+// A payment link has no status to read, so payment is established from its
+// checkout sessions. Nothing to update when none of them completed: the link
+// simply has not been paid yet.
+async function syncInvoiceFromStripeLink(invoice) {
+  // No link was ever created (Stripe refused at creation time, say). There is
+  // nothing to ask about, and asking without an id would read the account's
+  // other payments as this one's.
+  if (!invoice.stripePaymentLinkId) return invoice.status === 'Paid' ? 'paid' : 'open';
+
+  const secretKey = await resolveStripeForInvoice(invoice);
+  const payment = await getStripePaymentLinkPayment(invoice.stripePaymentLinkId, secretKey);
+
+  if (!payment) return invoice.status === 'Paid' ? 'paid' : 'open';
+
+  await applyStripePaid(invoice, {
+    paidAt: payment.paidAt,
+    fee: payment.fee,
+    netAmount: payment.netAmount,
+    notes: 'Paid through Stripe payment link',
+  });
+  return 'paid';
+}
+
 async function syncInvoiceFromStripe(invoice) {
+  // Payment links are a different shape entirely — there is no invoice on
+  // Stripe's side to ask about.
+  if (invoice.stripeMode === 'link' || (!invoice.stripeInvoiceId && invoice.stripePaymentLinkId)) {
+    return syncInvoiceFromStripeLink(invoice);
+  }
+  return syncInvoiceFromStripeInvoice(invoice);
+}
+
+async function syncInvoiceFromStripeInvoice(invoice) {
   const secretKey = await resolveStripeForInvoice(invoice);
   const { status, invoiceUrl, paidAt } = await getStripeInvoiceStatus(invoice.stripeInvoiceId, secretKey);
   invoice.stripeInvoiceStatus = status;
   if (invoiceUrl) invoice.stripeInvoiceUrl = invoiceUrl;
 
   if (status === 'paid') {
-    const wasAlreadyPaid = invoice.status === 'Paid';
-
-    invoice.status = 'Paid';
-    if (!invoice.paidAt) invoice.paidAt = paidAt ? new Date(paidAt) : new Date();
-
-    const phUpdate = {
-      status: 'Completed',
-      paymentMethod: 'Stripe',
-      notes: 'Marked paid via Stripe sync',
-    };
-
+    let fee = null;
+    let netAmount = null;
     if (!invoice.stripeFee) {
       const feeData = await getStripeInvoiceFee(invoice.stripeInvoiceId, secretKey);
       if (feeData) {
-        invoice.stripeFee = feeData.fee;
-        invoice.netAmount = feeData.netAmount;
-        phUpdate.taxFee = feeData.fee;
+        fee = feeData.fee;
+        netAmount = feeData.netAmount;
       }
-    } else {
-      phUpdate.taxFee = invoice.stripeFee;
     }
-
-    await invoice.save();
-    if (!wasAlreadyPaid) {
-      // Convert inquiry → client BEFORE writing PH so it's linked from the start.
-      try { await convertInquiryClientOnPaid(invoice); }
-      catch (e) { console.error('inquiry conversion on Stripe paid failed:', e.message); }
-    }
-    // Upsert AFTER so PH gets the fresh clientId + brand — otherwise non-admin
-    // users' Finance page (filtered by assignments) wouldn't see the row.
-    await upsertPaymentHistoryFor(invoice, phUpdate);
-
-    if (!wasAlreadyPaid) {
-      await notifyAdmins({ clientName: invoice.clientName, amount: invoice.amount, invoiceNumber: invoice.invoiceNumber, title: invoice.title });
-      await emitInvoicePaid(invoice);
-    }
+    await applyStripePaid(invoice, { paidAt, fee, netAmount, notes: 'Marked paid via Stripe sync' });
   } else {
     await invoice.save();
   }
@@ -661,7 +745,8 @@ export const syncInvoicePaypalStatus = async (req, res) => {
     const invoice = await Invoice.findById(req.params.id);
     if (!invoice) return res.status(404).json({ message: 'Invoice not found' });
 
-    const isStripe = invoice.provider === 'stripe' && invoice.stripeInvoiceId;
+    const isStripe = invoice.provider === 'stripe'
+      && (invoice.stripeInvoiceId || invoice.stripePaymentLinkId);
     const isPaypal = invoice.provider !== 'stripe' && invoice.paypalInvoiceId;
 
     if (!isStripe && !isPaypal) {
@@ -681,11 +766,16 @@ export const syncInvoicePaypalStatus = async (req, res) => {
       paypalFee:           invoice.paypalFee ?? null,
       stripeInvoiceStatus: invoice.stripeInvoiceStatus,
       stripeInvoiceUrl:    invoice.stripeInvoiceUrl,
+      stripeMode:          invoice.stripeMode || 'invoice',
+      stripePaymentLinkUrl: invoice.stripePaymentLinkUrl || null,
       stripeFee:           invoice.stripeFee ?? null,
       status:              invoice.status,
       netAmount:           invoice.netAmount ?? null,
     });
   } catch (err) {
+    // console.error so the provider's reason shows in the server log too —
+    // console.log is silenced unless VERBOSE_LOGS is on.
+    console.error(`Invoice sync failed for ${req.params.id}:`, err.message);
     res.status(500).json({ message: 'Error syncing invoice status', error: err.message });
   }
 };
@@ -738,6 +828,26 @@ export async function autoSyncPendingInvoices() {
         await syncInvoiceFromStripe(inv);
       } catch (e) {
         console.error(`autoSync (stripe) invoice ${inv._id} failed:`, e.message);
+      }
+      await _sleep(250);
+    }
+
+    // Stripe payment links. Nothing reports a status for these, so the only way
+    // to notice a payment without a webhook is to look at the link's sessions.
+    const pendingStripeLinks = await Invoice.find({
+      status: 'Pending',
+      provider: 'stripe',
+      stripePaymentLinkId: { $exists: true, $ne: null },
+      createdAt: { $gte: cutoff },
+    })
+      .sort({ createdAt: -1 })
+      .limit(50);
+
+    for (const inv of pendingStripeLinks) {
+      try {
+        await syncInvoiceFromStripeLink(inv);
+      } catch (e) {
+        console.error(`autoSync (stripe link) invoice ${inv._id} failed:`, e.message);
       }
       await _sleep(250);
     }
@@ -802,7 +912,16 @@ export const sendInvoiceEmail = async (req, res) => {
 
     const fmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(invoice.amount);
     const brand = invoice.brand || 'Our Team';
-    const ppLink = invoice.paypalInvoiceUrl || '';
+    // Whichever link this invoice is actually paid through. A Stripe payment
+    // link is the whole point of that mode — Stripe emails nothing for it, so
+    // if this email doesn't carry the URL, nobody ever sees it.
+    const payUrl = invoice.paypalInvoiceUrl
+      || invoice.stripePaymentLinkUrl
+      || invoice.stripeInvoiceUrl
+      || '';
+    const viaPaypal = !!invoice.paypalInvoiceUrl;
+    const payWord = viaPaypal ? 'PayPal' : 'Stripe';
+    const payColor = viaPaypal ? '#0070ba' : '#635bff';
 
     const html = `<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -810,7 +929,7 @@ export const sendInvoiceEmail = async (req, res) => {
 <table width="100%" cellpadding="0" cellspacing="0" style="background:#f5f7fa;padding:30px 0;">
   <tr><td align="center">
     <table width="600" cellpadding="0" cellspacing="0" style="background:#fff;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,.1);overflow:hidden;max-width:600px;">
-      <tr><td style="background:linear-gradient(135deg,#0070ba,#003087);padding:40px 30px;text-align:center;">
+      <tr><td style="background:${payColor};padding:40px 30px;text-align:center;">
         <h1 style="margin:0;color:#fff;font-size:26px;font-weight:700;">Invoice from ${brand}</h1>
         ${invoice.invoiceNumber ? `<p style="margin:12px 0 0;color:rgba(255,255,255,.85);font-size:14px;">Invoice # ${invoice.invoiceNumber}</p>` : ''}
         <p style="margin:8px 0 0;color:rgba(255,255,255,.75);font-size:13px;">${new Date().toLocaleDateString('en-US',{year:'numeric',month:'long',day:'numeric'})}</p>
@@ -818,7 +937,7 @@ export const sendInvoiceEmail = async (req, res) => {
       <tr><td style="padding:40px 30px;">
         <p style="margin:0 0 20px;font-size:16px;color:#333;">Dear ${toName || invoice.clientName || 'Valued Client'},</p>
         <p style="margin:0 0 30px;font-size:15px;color:#666;line-height:1.8;">
-          Please find your invoice details below. Click the button to view and pay your invoice securely via PayPal.
+          Please find your invoice details below.${payUrl ? ` Click the button to pay securely via ${payWord}.` : ''}
         </p>
         <div style="background:#f8f9fa;border-radius:10px;padding:25px;border:1px solid #e9ecef;margin-bottom:30px;">
           <h2 style="margin:0 0 16px;font-size:17px;font-weight:600;color:#333;border-bottom:2px solid #0070ba;padding-bottom:10px;">Invoice Details</h2>
@@ -838,15 +957,15 @@ export const sendInvoiceEmail = async (req, res) => {
           </div>
         </div>
         ${extraNote ? `<p style="font-size:14px;color:#555;margin-bottom:24px;">${extraNote}</p>` : ''}
-        ${ppLink ? `<div style="text-align:center;margin:30px 0;">
-          <a href="${ppLink}" style="display:inline-block;background:#0070ba;color:#fff;padding:16px 40px;border-radius:8px;font-weight:700;font-size:16px;text-decoration:none;box-shadow:0 4px 12px rgba(0,112,186,.4);">
-            Pay Invoice via PayPal
+        ${payUrl ? `<div style="text-align:center;margin:30px 0;">
+          <a href="${payUrl}" style="display:inline-block;background:${payColor};color:#fff;padding:16px 40px;border-radius:8px;font-weight:700;font-size:16px;text-decoration:none;">
+            Pay Invoice via ${payWord}
           </a>
-          <p style="margin:16px 0 0;font-size:12px;color:#999;">Or copy: <a href="${ppLink}" style="color:#0070ba;word-break:break-all;">${ppLink}</a></p>
+          <p style="margin:16px 0 0;font-size:12px;color:#999;">Or copy: <a href="${payUrl}" style="color:${payColor};word-break:break-all;">${payUrl}</a></p>
         </div>` : ''}
         <div style="border-top:1px solid #e9ecef;padding-top:24px;margin-top:24px;">
           <p style="margin:0;font-size:14px;color:#666;">Thank you for your business!</p>
-          <p style="margin:16px 0 0;font-size:14px;color:#333;">Best regards,<br><strong style="color:#0070ba;">${brand}</strong></p>
+          <p style="margin:16px 0 0;font-size:14px;color:#333;">Best regards,<br><strong style="color:${payColor};">${brand}</strong></p>
         </div>
       </td></tr>
       <tr><td style="background:#f8f9fa;padding:16px 30px;text-align:center;border-top:1px solid #e9ecef;">
@@ -857,7 +976,7 @@ export const sendInvoiceEmail = async (req, res) => {
 </table>
 </body></html>`;
 
-    const text = `Invoice from ${brand}\n\nDear ${toName || invoice.clientName},\n\nService: ${invoice.title}\n${invoice.description ? `Description: ${invoice.description}\n` : ''}Amount: ${fmt}\n${invoice.invoiceNumber ? `Invoice #: ${invoice.invoiceNumber}\n` : ''}${ppLink ? `\nPay here: ${ppLink}\n` : ''}\nThank you!\n${brand}`;
+    const text = `Invoice from ${brand}\n\nDear ${toName || invoice.clientName},\n\nService: ${invoice.title}\n${invoice.description ? `Description: ${invoice.description}\n` : ''}Amount: ${fmt}\n${invoice.invoiceNumber ? `Invoice #: ${invoice.invoiceNumber}\n` : ''}${payUrl ? `\nPay here: ${payUrl}\n` : ''}\nThank you!\n${brand}`;
 
     await sendEmail(senderId, {
       to: recipient,
@@ -988,6 +1107,35 @@ export const stripeInvoiceWebhook = async (req, res) => {
     const type = event.type;
     const obj  = event.data?.object;
     if (!obj?.id) return;
+
+    // A completed checkout is how a payment link reports itself. The session
+    // carries the link it came from, and the CRM invoice id we put in its
+    // metadata, so either will find the row.
+    const checkoutEvents = new Set([
+      'checkout.session.completed',
+      'checkout.session.async_payment_succeeded',
+    ]);
+    if (checkoutEvents.has(type)) {
+      const linkId = typeof obj.payment_link === 'string' ? obj.payment_link : obj.payment_link?.id;
+      const crmId = obj.metadata?.crmInvoiceId;
+      const linked = linkId
+        ? await Invoice.findOne({ stripePaymentLinkId: linkId })
+        : (crmId ? await Invoice.findById(crmId).catch(() => null) : null);
+
+      if (!linked) {
+        console.log(`[Stripe webhook] ${type} for ${obj.id} — no matching CRM invoice`);
+        return;
+      }
+      if (obj.payment_status !== 'paid' && obj.payment_status !== 'no_payment_required') {
+        console.log(`[Stripe webhook] ${type} for ${obj.id} — not paid yet (${obj.payment_status})`);
+        return;
+      }
+      // Through the same sync path as everything else, so the fee is looked up
+      // and the paid side-effects fire exactly once.
+      await syncInvoiceFromStripeLink(linked);
+      console.log(`[Stripe webhook] ${type} processed for CRM invoice ${linked._id}`);
+      return;
+    }
 
     // Only care about invoice-level events we can act on.
     const relevant = new Set([

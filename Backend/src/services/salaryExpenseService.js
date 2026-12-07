@@ -37,13 +37,24 @@ export async function syncSalaryExpense(salary, userId) {
   const usd = Math.round((grossPKR / rate) * 100) / 100;
   const periodLabel = `${MONTHS[(salary.month || 1) - 1]} ${salary.year}`;
 
+  // The expense lands in the month the salary was paid, not the month it was
+  // for: November's payroll paid on 3 December is a December cost. Records from
+  // before paidOn existed keep the date they always had.
+  const paidOn = salary.paidOn ? new Date(salary.paidOn) : null;
+  const expenseDate = paidOn && !Number.isNaN(paidOn.getTime())
+    ? paidOn
+    : new Date(salary.year, (salary.month || 1) - 1, 1);
+  const paidNote = paidOn
+    ? ` Paid on ${paidOn.getUTCDate()} ${MONTHS[paidOn.getUTCMonth()]} ${paidOn.getUTCFullYear()}.`
+    : '';
+
   const fields = {
     title: `Salary — ${employee?.Name || 'Employee'} — ${periodLabel}`,
-    description: `Payroll for ${periodLabel}. ${salary.presentDays}/${salary.totalWorkingDays} days worked.`,
+    description: `Payroll for ${periodLabel}. ${salary.presentDays}/${salary.totalWorkingDays} days worked.${paidNote}`,
     amount: usd,
     category: 'Salary',
     brand: '',                // payroll isn't tied to a single brand
-    expenseDate: new Date(salary.year, (salary.month || 1) - 1, 1),
+    expenseDate,
     currency: 'USD',
     originalAmount: grossPKR,
     originalCurrency: 'PKR',
