@@ -6,7 +6,8 @@
     "dev": "nodemon src/server.js",
     "seed:permissions": "node src/scripts/seedPermissions.js",
     "seed:admin": "node src/scripts/seedAdmin.js",
-    "db:check": "node src/scripts/checkDbHealth.js"
+    "db:check": "node src/scripts/checkDbHealth.js",
+    "db:drop-employee-pass": "node src/scripts/dropEmployeePass.js"
   },
   "type": "module",
   "keywords": [],

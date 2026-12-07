@@ -69,6 +69,8 @@ import AdminAssetRoutes from './routes/AdminAssetRoutes.js';
 import PublicInquiryRoutes from './routes/PublicInquiryRoutes.js';
 import BrandRoutes from './routes/BrandRoutes.js';
 import ChecklistRoutes from './routes/ChecklistRoutes.js';
+import EmployeeSelfRoutes from './routes/EmployeeSelfRoutes.js';
+import EmployeeRequestRoutes from './routes/EmployeeRequestRoutes.js';
 
 if (!process.env.JWT_SECRET) {
     console.error("ERROR: JWT_SECRET is not set in environment variables. Please add it to your .env file.");
@@ -317,6 +319,10 @@ app.use("/api/users", UserRoutes);
 app.use("/api/clients", ClientRoutes);
 app.use("/api/packages", optionalAuth, auditLog({ module: 'Packages', entityType: 'Package' }), PackageRoutes);
 app.use("/api/employees", optionalAuth, auditLog({ module: 'Employees', entityType: 'Employee' }), EmployeeRoutes);
+// An employee's own portal, and the admin queue for what they ask for. Both
+// log inside their controllers, so neither is wrapped in auditLog.
+app.use("/api/me", EmployeeSelfRoutes);
+app.use("/api/employee-requests", EmployeeRequestRoutes);
 app.use("/api/salaries", optionalAuth, auditLog({ module: 'Salaries', entityType: 'Salary' }), SalaryRoutes);
 app.use("/api/loans", auditLog({ module: 'Loans', entityType: 'Loan' }), LoanRoutes);
 app.use("/api/project-details", auditLog({ module: 'Projects', entityType: 'ProjectDetail' }), ProjectDetailRoutes);

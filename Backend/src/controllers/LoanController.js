@@ -3,7 +3,9 @@ import Employee from "../model/Employee.js";
 import { planLoanDeductions } from "../services/loanService.js";
 import { logRecordChange } from '../services/activityLogService.js';
 
-const populateEmployee = (q) => q.populate('employee', 'Name designation salary');
+const populateEmployee = (q) => q
+  .populate('employee', 'Name designation salary')
+  .populate('adjustments.by', 'First_Name Last_Name');
 
 // GET /api/loans?employee=&status=
 export async function getLoans(req, res) {
@@ -64,15 +66,41 @@ export async function createLoan(req, res) {
 }
 
 // PUT /api/loans/:id
-// Editable: reason, installmentAmount, and status (cancel / reactivate).
-// Principal and repayments are history and are not rewritten here.
+// Editable: reason, installmentAmount, status (cancel / reactivate), and — for
+// administrators only — remainingAmount (+ adjustReason).
+// Principal and repayments are history and are not rewritten here: a new
+// remaining amount is recorded as an adjustment of the difference.
 export async function updateLoan(req, res) {
   try {
     const loan = await Loan.findById(req.params.id);
     if (!loan) return res.status(404).json({ message: "Loan not found." });
 
-    const { reason, installmentAmount, status } = req.body;
+    const { reason, installmentAmount, status, remainingAmount, adjustReason } = req.body;
     if (reason !== undefined) loan.reason = String(reason).trim();
+
+    let adjusted = null;
+    if (remainingAmount !== undefined && remainingAmount !== null && remainingAmount !== '') {
+      if (req.user?.Role !== 'Admin') {
+        return res.status(403).json({ message: "Only an administrator can change what is left on a loan." });
+      }
+      const target = Math.round(Number(remainingAmount));
+      if (!Number.isFinite(target) || target < 0) {
+        return res.status(400).json({ message: "Remaining amount can't be negative." });
+      }
+      const delta = target - loan.remainingAmount;
+      if (delta !== 0) {
+        loan.adjustments.push({
+          amount: delta,
+          reason: String(adjustReason || '').trim().slice(0, 300),
+          by: req.user._id,
+        });
+        // Follow the balance: cleared means repaid, owing again reopens a
+        // repaid loan. A cancelled loan stays cancelled until reactivated.
+        if (target === 0 && loan.status === 'active') loan.status = 'completed';
+        if (target > 0 && loan.status === 'completed') loan.status = 'active';
+        adjusted = { from: target - delta, to: target, delta };
+      }
+    }
 
     if (installmentAmount !== undefined) {
       const amt = Math.round(Number(installmentAmount));
@@ -92,7 +120,10 @@ export async function updateLoan(req, res) {
 
     await loan.save();
     const populated = await populateEmployee(Loan.findById(loan._id));
-    await logRecordChange({ req, verb: 'updated', entityType: 'Loan', module: 'Salary', doc: populated });
+    await logRecordChange({
+      req, verb: 'updated', entityType: 'Loan', module: 'Salary', doc: populated,
+      extra: adjusted ? { remainingChanged: adjusted } : {},
+    });
     res.status(200).json({ message: "Loan updated", loan: populated });
   } catch (error) {
     console.error('updateLoan error:', error);

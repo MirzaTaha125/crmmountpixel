@@ -1,5 +1,6 @@
 import User from "../model/User.js";
 import Client from "../model/Client.js";
+import Employee from "../model/Employee.js";
 import bcrypt from "bcryptjs";
 import { attachStripeKey } from "../services/affiliateService.js";
 import UserPermission from "../model/UserPermission.js";
@@ -299,6 +300,9 @@ export async function deleteUser(req, res) {
   try {
     const user = await User.findByIdAndDelete(req.params.id);
     if (!user) return res.status(404).json({ message: "User not found" });
+
+    // An employee linked to this login loses the link, not their record.
+    await Employee.updateMany({ userId: user._id }, { $set: { userId: null } });
 
     // Log activity (only for admin actions)
     if (req.user && req.user.Role === 'Admin') {
